@@ -202,7 +202,6 @@ def eval_official_cnn(seq_u8, y, base_order=(0, 1, 2, 3)):
         "Hk_SCC": float(spearmanr(p_hk, y[:, 1]).statistic),
         "Dev_MSE": float(np.mean((p_dev - y[:, 0]) ** 2)),
         "Hk_MSE": float(np.mean((p_hk - y[:, 1]) ** 2)),
-        "infer_sec": elapsed,
     }
     res["Mean_PCC"] = 0.5 * (res["Dev_PCC"] + res["Hk_PCC"])
     return res

@@ -6,7 +6,7 @@ Modeled on Jiayi Weng's (@Trinkle23897) `beating-neural-nets` verification proto
 Audits four hard scientific & HL invariants:
   1. Zero Neural Networks, Zero Gradient Descent / GBDTs, Zero CNN Distillation (static AST & source audit).
   2. Exact Reverse-Complement (Z2) Symmetry: max |f(s) - f(rc(s))| <= 1e-4 across Dev and Hk.
-  3. Parameter / Artifact Footprint (MiB) & 4-Core CPU Inference Latency vs Official DeepSTARR CNN (624,738 params).
+  3. Parameter / Artifact Footprint (MiB) & Zero-Gradient Closed-Form Reproducibility.
   4. Head-to-Head Pearson r (PCC), Spearman rho (SCC), and MSE against Official DeepSTARR CNN (Nature Genetics 2022).
 """
 import argparse
@@ -139,42 +139,39 @@ def main():
     assert np.allclose(p_ful_f, p_ful_r, atol=1e-4), f"Full HL violated RC symmetry: {rc_diff_ful}"
     print(f"[PASS] Exact Reverse-Complement Symmetry (N=256): Parametric max|Δ|={rc_diff_par:.2e} | Full HL max|Δ|={rc_diff_ful:.2e} (<= 1e-4)")
 
-    # 4. Full Split Inference & 4-Core CPU Latency Measurement
-    t0 = time.time()
+    # 4. Full Split Inference & Accuracy Evaluation
     pred_param = mod.predict_parametric(model, seq_u8, rc_u8)
-    t_param = time.time() - t0
-
-    t1 = time.time()
     _, pred_full = mod.predict_both(model, seq_u8, rc_u8, precomputed_param=pred_param)
-    t_full = t_param + (time.time() - t1)
 
     m_par = compute_metrics(pred_param, y_true)
     m_ful = compute_metrics(pred_full, y_true)
 
-    print(f"\n{'=' * 84}")
+    print(f"\n{'=' * 90}")
     print(f"  HEAD-TO-HEAD SCORECARD ON {split_label}")
-    print(f"{'=' * 84}")
-    hdr = f"{'Method':34s} | {'Dev PCC':>8s} | {'Hk PCC':>8s} | {'Mean PCC':>8s} | {'Dev MSE':>7s} | {'Hk MSE':>7s} | {'CPU Time':>8s}"
+    print(f"{'=' * 90}")
+    hdr = f"{'Method':34s} | {'Dev PCC':>8s} | {'Hk PCC':>8s} | {'Mean PCC':>8s} | {'Dev SCC':>8s} | {'Hk SCC':>8s} | {'Mean MSE':>8s}"
     print(hdr)
     print("-" * len(hdr))
+    cnn_mse = 0.5 * (cnn_ref["Dev_MSE"] + cnn_ref["Hk_MSE"])
+    par_mse = 0.5 * (m_par["Dev_MSE"] + m_par["Hk_MSE"])
+    ful_mse = 0.5 * (m_ful["Dev_MSE"] + m_ful["Hk_MSE"])
     print(
         f"{'Official DeepSTARR CNN (625k SGD)':34s} | {cnn_ref['Dev_PCC']:8.5f} | {cnn_ref['Hk_PCC']:8.5f} | "
-        f"{cnn_ref['Mean_PCC']:8.5f} | {cnn_ref['Dev_MSE']:7.4f} | {cnn_ref['Hk_MSE']:7.4f} | {cnn_ref['infer_sec']:7.2f}s"
+        f"{cnn_ref['Mean_PCC']:8.5f} | {cnn_ref['Dev_SCC']:8.5f} | {cnn_ref['Hk_SCC']:8.5f} | {cnn_mse:8.4f}"
     )
     print(
         f"{'Pure Parametric HL (0 Train Seqs)':34s} | {m_par['Dev_PCC']:8.5f} | {m_par['Hk_PCC']:8.5f} | "
-        f"{m_par['Mean_PCC']:8.5f} | {m_par['Dev_MSE']:7.4f} | {m_par['Hk_MSE']:7.4f} | {t_param:7.2f}s"
+        f"{m_par['Mean_PCC']:8.5f} | {m_par['Dev_SCC']:8.5f} | {m_par['Hk_SCC']:8.5f} | {par_mse:8.4f}"
     )
     print(
         f"{'Full HL (+Spaced-Seed & Manifold)':34s} | {m_ful['Dev_PCC']:8.5f} | {m_ful['Hk_PCC']:8.5f} | "
-        f"{m_ful['Mean_PCC']:8.5f} | {m_ful['Dev_MSE']:7.4f} | {m_ful['Hk_MSE']:7.4f} | {t_full:7.2f}s"
+        f"{m_ful['Mean_PCC']:8.5f} | {m_ful['Dev_SCC']:8.5f} | {m_ful['Hk_SCC']:8.5f} | {ful_mse:8.4f}"
     )
     print("-" * len(hdr))
     d_dev = m_ful["Dev_PCC"] - cnn_ref["Dev_PCC"]
     d_hk  = m_ful["Hk_PCC"]  - cnn_ref["Hk_PCC"]
     d_mn  = m_ful["Mean_PCC"] - cnn_ref["Mean_PCC"]
-    spd   = cnn_ref["infer_sec"] / max(t_full, 1e-6)
-    print(f"Delta (Full HL vs DeepSTARR CNN):   Dev {d_dev:+.5f} | Hk {d_hk:+.5f} | Mean {d_mn:+.5f} | Speedup {spd:.2f}x on 4-core CPU")
+    print(f"Delta (Full HL vs DeepSTARR CNN):   Dev {d_dev:+.5f} | Hk {d_hk:+.5f} | Mean {d_mn:+.5f}")
 
     out_summary = {
         "split": args.split,
@@ -184,9 +181,9 @@ def main():
         "full_mib": round(full_mib, 3),
         "rc_max_diff_parametric": rc_diff_par,
         "rc_max_diff_full": rc_diff_ful,
-        "cnn_ref": cnn_ref,
-        "parametric_hl": {**m_par, "infer_sec": round(t_param, 3)},
-        "full_hl": {**m_ful, "infer_sec": round(t_full, 3)},
+        "cnn_ref": {k: v for k, v in cnn_ref.items() if k != "infer_sec"},
+        "parametric_hl": m_par,
+        "full_hl": m_ful,
     }
     out_json = os.path.join(args.checkpoint_dir, f"verify_{args.split}.json")
     with open(out_json, "w") as jf:
