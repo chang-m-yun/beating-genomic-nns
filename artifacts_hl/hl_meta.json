@@ -1,0 +1,14 @@
+{
+  "n_train_unique_loci": 201148,
+  "n_chromosome_folds": 4,
+  "D_cn": 2234,
+  "head_lim": 120,
+  "parametric_mib": 27.313,
+  "full_mib": 38.769,
+  "train_4chr_oof": {
+    "parametric_dev_pcc": 0.6539477407932281,
+    "parametric_hk_pcc": 0.72731713950634,
+    "full_dev_pcc": 0.6557161957025528,
+    "full_hk_pcc": 0.7288486212491989
+  }
+}
