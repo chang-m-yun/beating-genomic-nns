@@ -4,6 +4,8 @@ This directory contains self-contained, reproducible verification scripts auditi
 
 Every script uses only relative repository paths, the released `artifacts_hl/` checkpoints, and the official DeepSTARR Zenodo 5502060 data (`data/`).
 
+Reviewed and written with Gemini Neon.
+
 ---
 
 ## Setup & Reproduction
