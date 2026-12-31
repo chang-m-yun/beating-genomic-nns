@@ -11,3 +11,5 @@ data/*
 # Scratch caches & intermediate Gram matrices
 runs/*
 !runs/trials.jsonl
+!runs/trials_v2.jsonl
+

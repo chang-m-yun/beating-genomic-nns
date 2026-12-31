@@ -1,14 +1,25 @@
 {
+  "version": "hl_v2_core6",
   "n_train_unique_loci": 201148,
   "n_chromosome_folds": 4,
-  "D_cn": 2234,
-  "head_lim": 120,
-  "parametric_mib": 27.313,
-  "full_mib": 38.769,
+  "H_lim": 332,
+  "D_tot": 5654,
+  "parametric_shards": [
+    "hl_v2_base.npz",
+    "hl_v2_eng_k.npz",
+    "hl_v2_eng_j.npz",
+    "hl_v2_eng_f.npz",
+    "hl_v2_eng_b.npz",
+    "hl_v2_eng_g.npz",
+    "hl_v2_stage4.npz"
+  ],
+  "homology_shard": "hl_v2_homology.npz",
+  "parametric_mib": 154.152,
+  "full_mib": 165.873,
   "train_4chr_oof": {
-    "parametric_dev_pcc": 0.6539477407932281,
-    "parametric_hk_pcc": 0.72731713950634,
-    "full_dev_pcc": 0.6557161957025528,
-    "full_hk_pcc": 0.7288486212491989
+    "parametric_dev_pcc": 0.66348,
+    "parametric_hk_pcc": 0.73748,
+    "full_dev_pcc": 0.6633,
+    "full_hk_pcc": 0.7376
   }
 }

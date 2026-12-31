@@ -192,7 +192,6 @@ def eval_official_cnn(seq_u8, y, base_order=(0, 1, 2, 3)):
             preds_dev.append(d_out)
             preds_hk.append(hk_out)
 
-    elapsed = time.time() - t0
     p_dev = np.concatenate(preds_dev)
     p_hk = np.concatenate(preds_hk)
     res = {
@@ -204,6 +203,24 @@ def eval_official_cnn(seq_u8, y, base_order=(0, 1, 2, 3)):
         "Hk_MSE": float(np.mean((p_hk - y[:, 1]) ** 2)),
     }
     res["Mean_PCC"] = 0.5 * (res["Dev_PCC"] + res["Hk_PCC"])
+
+    # DeepSTARRVal/Test store N//2 forward strands followed by N//2 exact reverse-complement strands
+    half = len(seq_u8) // 2
+    if len(seq_u8) == 2 * half and np.allclose(y[:half], y[half:]):
+        p_dev_2s = 0.5 * (p_dev[:half] + p_dev[half:])
+        p_hk_2s = 0.5 * (p_hk[:half] + p_hk[half:])
+        p_dev_2s_full = np.concatenate([p_dev_2s, p_dev_2s])
+        p_hk_2s_full = np.concatenate([p_hk_2s, p_hk_2s])
+        both = {
+            "Dev_PCC": float(pearsonr(p_dev_2s_full, y[:, 0])[0]),
+            "Hk_PCC": float(pearsonr(p_hk_2s_full, y[:, 1])[0]),
+            "Dev_SCC": float(spearmanr(p_dev_2s_full, y[:, 0]).statistic),
+            "Hk_SCC": float(spearmanr(p_hk_2s_full, y[:, 1]).statistic),
+            "Dev_MSE": float(np.mean((p_dev_2s_full - y[:, 0]) ** 2)),
+            "Hk_MSE": float(np.mean((p_hk_2s_full - y[:, 1]) ** 2)),
+        }
+        both["Mean_PCC"] = 0.5 * (both["Dev_PCC"] + both["Hk_PCC"])
+        res["both_strands_avg"] = both
     return res
 
 def main():

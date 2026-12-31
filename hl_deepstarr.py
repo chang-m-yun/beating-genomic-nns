@@ -4824,10 +4824,4924 @@ def predict_both(model, seq_u8, rc_u8, precomputed_param=None):
     return pred_param, pred_full
 
 
+
+# ======================================================================================
+# 7. HEURISTIC LEARNING v2 (CORE6 MULTI-SCALE SUMMIT MAXPOOL + CKN + RKHS + DUAL HOMOLOGY)
+# ======================================================================================
+# Preserves legacy v1 entrypoints as *_v1 while upgrading default load_checkpoint,
+# predict_parametric, predict_both, and fit_and_save to the Zero-NN HL v2 Core6 grammar.
+
+import zipfile as _zipfile
+
+fit_and_save_v1 = fit_and_save
+load_checkpoint_v1 = load_checkpoint
+predict_parametric_v1 = predict_parametric
+predict_both_v1 = predict_both
+
+CPP_HL_V2 = r"""
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <algorithm>
+#include <immintrin.h>
+#include <omp.h>
+
+static inline float fexp_v2(float x) {
+    x = std::max(-14.f, std::min(14.f, x));
+    float fx = x * 1.44269504f;
+    int32_t k = (int32_t)(fx + (fx >= 0.f ? 0.5f : -0.5f));
+    float r = x - k * 0.69314718f;
+    float p = 1.f + r * (1.f + r * (0.5f + r * (0.16666667f + r * 0.04166667f)));
+    float pw; int32_t ki = (k + 127) << 23; memcpy(&pw, &ki, 4);
+    return p * pw;
+}
+
+static inline float facos_v2(float x) {
+    x = std::max(-1.f, std::min(1.f, x));
+    float ax = fabsf(x);
+    float ret = ((-0.0187293f * ax + 0.0742610f) * ax - 0.2121144f) * ax + 1.5707288f;
+    ret *= sqrtf(std::max(0.f, 1.f - ax));
+    return (x < 0.f) ? (3.14159265f - ret) : ret;
+}
+
+static inline float arccos_j1_poly(float c) {
+    c = std::max(-0.999999f, std::min(0.999999f, c));
+    float th = facos_v2(c);
+    float sn = sqrtf(std::max(0.f, 1.f - c * c));
+    return 0.318309886f * (sn + (3.14159265f - th) * c);
+}
+
+static float G_V2_AC1[4097];
+static float G_V2_AC2[4097];
+struct V2ArcCosLUT {
+    V2ArcCosLUT() {
+        auto j1_d = [](double c) {
+            c = std::max(-1.0, std::min(1.0, c));
+            double th = acos(c);
+            return (sqrt(std::max(0.0, 1.0 - c * c)) + (3.14159265358979323846 - th) * c) * 0.31830988618379067;
+        };
+        for (int i = 0; i <= 4096; ++i) {
+            double c = -1.0 + (2.0 * (double)i) / 4096.0;
+            double v1 = j1_d(c);
+            G_V2_AC1[i] = (float)v1;
+            G_V2_AC2[i] = (float)j1_d(v1);
+        }
+    }
+} g_v2_ac_lut;
+
+static inline float arccos1_lut_fast(float c) {
+    c = std::max(-1.f, std::min(1.f, c));
+    float u = (c + 1.f) * 2048.f;
+    int i = std::min(4095, (int)u);
+    return G_V2_AC1[i] + (u - (float)i) * (G_V2_AC1[i + 1] - G_V2_AC1[i]);
+}
+
+static inline float arccos2_lut_fast(float c) {
+    c = std::max(-1.f, std::min(1.f, c));
+    float u = (c + 1.f) * 2048.f;
+    int i = std::min(4095, (int)u);
+    return G_V2_AC2[i] + (u - (float)i) * (G_V2_AC2[i + 1] - G_V2_AC2[i]);
+}
+
+struct HashEntryColVal { int32_t col; float val; };
+
+static inline void dot_quant16_sorted(
+    std::vector<HashEntryColVal>& row_e, double nm2_init,
+    const float* W16, const float* b16, float* out_h16
+) {
+    double nm2 = nm2_init;
+    for (size_t k = 0; k < row_e.size(); ++k) nm2 += (double)row_e[k].val * (double)row_e[k].val;
+    std::sort(row_e.begin(), row_e.end(), [](const HashEntryColVal& a, const HashEntryColVal& b) { return a.col < b.col; });
+    float inv_n = (float)(1.0 / sqrt(nm2));
+    const float inv65k = 1.f / 65535.f;
+    __m256 acc0 = _mm256_loadu_ps(b16);
+    __m256 acc1 = _mm256_loadu_ps(b16 + 8);
+    for (size_t k = 0; k < row_e.size(); ++k) {
+        int q = (int)lrintf(row_e[k].val * inv_n * 65535.f);
+        uint16_t qu = (uint16_t)std::max(0, std::min(65535, q));
+        __m256 vx = _mm256_set1_ps((float)qu * inv65k);
+        const float* wp = W16 + (size_t)row_e[k].col * 16;
+        acc0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp), acc0);
+        acc1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 8), acc1);
+    }
+    _mm256_storeu_ps(out_h16, acc0);
+    _mm256_storeu_ps(out_h16 + 8, acc1);
+}
+
+// ============================================================================
+// A. SHARED CKN & 2-STRAND ARCCOS2 SPATIAL KERNELS (Engines B, F, G)
+// ============================================================================
+extern "C" void eval_dual_ckn_cpp(
+    const float* dot_E, const float* dot_O, const float* norm,
+    int M_rows, int K, float a_broad, float a_sharp, float* out_psi
+) {
+    const int k1 = K / 3, k2 = 2 * (K / 3);
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < M_rows; ++r) {
+        float nm = norm[r];
+        float inv_n = 1.f / (nm + 1e-6f);
+        const float* de = dot_E + (size_t)r * K;
+        const float* do_ = dot_O + (size_t)r * K;
+        float* op = out_psi + (size_t)r * K;
+        for (int k = 0; k < k1; ++k) {
+            float cp = (de[k] + do_[k]) * inv_n, cm = (de[k] - do_[k]) * inv_n;
+            float vp = fexp_v2(-a_broad * (1.f - cp)), vm = fexp_v2(-a_broad * (1.f - cm));
+            op[k] = nm * (0.55f * std::max(vp, vm) + 0.45f * 0.5f * (vp + vm));
+        }
+        for (int k = k1; k < k2; ++k) {
+            float cp = (de[k] + do_[k]) * inv_n, cm = (de[k] - do_[k]) * inv_n;
+            float vp = fexp_v2(-a_sharp * (1.f - cp)), vm = fexp_v2(-a_sharp * (1.f - cm));
+            op[k] = nm * (0.60f * std::max(vp, vm) + 0.40f * 0.5f * (vp + vm));
+        }
+        for (int k = k2; k < K; ++k) {
+            float cp = (de[k] + do_[k]) * inv_n, cm = (de[k] - do_[k]) * inv_n;
+            op[k] = 0.5f * nm * (arccos_j1_poly(cp) + arccos_j1_poly(cm));
+        }
+    }
+}
+
+extern "C" void readout_palindrome_map_cpp(
+    const float* S, int B, int W, int K, int min_sep, float* out_feat
+) {
+    const int half_w = W / 2;
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < B; ++b) {
+        const float* sb = S + (size_t)b * W * K;
+        float* ox = out_feat + (size_t)b * 6 * K;
+        float col[64];
+        for (int k = 0; k < K; ++k) {
+            float mx = -1e9f;
+            for (int w = 0; w < W; ++w) {
+                float v = sb[w * K + k];
+                col[w] = v;
+                if (v > mx) mx = v;
+            }
+            float lse = 0.f, r_core = 0.f, r_mid = 0.f, r_flk = 0.f;
+            int n_core = 0, n_mid = 0, n_flk = 0;
+            for (int w = 0; w < half_w; ++w) {
+                int q = W - 1 - w;
+                float vsum = col[w] + col[q];
+                lse += fexp_v2(2.5f * (col[w] - mx)) + fexp_v2(2.5f * (col[q] - mx));
+                float frac = (float)w / (float)half_w;
+                if (frac < 0.34f)      { r_flk  += vsum; n_flk  += 2; }
+                else if (frac < 0.67f) { r_mid  += vsum; n_mid  += 2; }
+                else                   { r_core += vsum; n_core += 2; }
+            }
+            if (W & 1) {
+                float vc = col[half_w];
+                lse += fexp_v2(2.5f * (vc - mx));
+                r_core += vc; n_core += 1;
+            }
+            float best2 = mx, pref = col[0];
+            for (int w = min_sep; w < W; ++w) {
+                if (col[w - min_sep] > pref) pref = col[w - min_sep];
+                if (pref + col[w] > best2) best2 = pref + col[w];
+            }
+            ox[k]         = mx;
+            ox[K + k]     = mx + 0.4f * logf(lse + 1e-6f);
+            ox[2 * K + k] = std::max(0.f, best2 - mx);
+            ox[3 * K + k] = r_core / (float)std::max(n_core, 1);
+            ox[4 * K + k] = r_mid  / (float)std::max(n_mid, 1);
+            ox[5 * K + k] = r_flk  / (float)std::max(n_flk, 1);
+        }
+    }
+}
+
+extern "C" void eval_z2_dense_krr_cpp(
+    const float* dot_E, const float* dot_O, const float* x_n2, const float* c_n2,
+    int B, int K4, float g_rbf1, float g_rbf2, float g_cauchy, float* out_K
+) {
+    const int k_ac2 = K4 / 3, k_ac1 = (K4 * 5) / 9, k_rb1 = (K4 * 7) / 9, k_rb2 = (K4 * 8) / 9;
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < B; ++b) {
+        float xn2 = x_n2[b], xn = sqrtf(xn2 + 1e-8f);
+        const float* de = dot_E + (size_t)b * K4;
+        const float* do_ = dot_O + (size_t)b * K4;
+        float* ok = out_K + (size_t)b * K4;
+        for (int k = 0; k < k_ac2; ++k) {
+            float cn = sqrtf(c_n2[k] + 1e-8f), inv = 1.f / (xn * cn + 1e-6f);
+            ok[k] = 0.5f * xn * cn * (arccos_j1_poly(arccos_j1_poly((de[k] + do_[k]) * inv)) + arccos_j1_poly(arccos_j1_poly((de[k] - do_[k]) * inv)));
+        }
+        for (int k = k_ac2; k < k_ac1; ++k) {
+            float cn = sqrtf(c_n2[k] + 1e-8f), inv = 1.f / (xn * cn + 1e-6f);
+            ok[k] = 0.5f * xn * cn * (arccos_j1_poly((de[k] + do_[k]) * inv) + arccos_j1_poly((de[k] - do_[k]) * inv));
+        }
+        for (int k = k_ac1; k < k_rb1; ++k) {
+            float dp2 = std::max(0.f, xn2 + c_n2[k] - 2.f * (de[k] + do_[k]));
+            float dm2 = std::max(0.f, xn2 + c_n2[k] - 2.f * (de[k] - do_[k]));
+            ok[k] = 0.5f * (fexp_v2(-g_rbf1 * dp2) + fexp_v2(-g_rbf1 * dm2));
+        }
+        for (int k = k_rb1; k < k_rb2; ++k) {
+            float dp2 = std::max(0.f, xn2 + c_n2[k] - 2.f * (de[k] + do_[k]));
+            float dm2 = std::max(0.f, xn2 + c_n2[k] - 2.f * (de[k] - do_[k]));
+            ok[k] = 0.5f * (fexp_v2(-g_rbf2 * dp2) + fexp_v2(-g_rbf2 * dm2));
+        }
+        for (int k = k_rb2; k < K4; ++k) {
+            float dp2 = std::max(0.f, xn2 + c_n2[k] - 2.f * (de[k] + do_[k]));
+            float dm2 = std::max(0.f, xn2 + c_n2[k] - 2.f * (de[k] - do_[k]));
+            ok[k] = 0.5f * (1.f / (1.f + g_cauchy * dp2) + 1.f / (1.f + g_cauchy * dm2));
+        }
+    }
+}
+
+// ============================================================================
+// B. SHARED CENTERED JACOBI-PCG CSR SOLVER KERNELS (Training)
+// ============================================================================
+extern "C" void compute_diag_mean_and_rhs8_cpp(
+    const int64_t* indptr, const int32_t* indices, const uint16_t* data_u16,
+    const int32_t* active_rows, int N_rows, int D_act,
+    const float* Y8_centered, float* out_diag_c, float* out_mu_x, float* out_rhs8
+) {
+    const float inv65k = 1.f / 65535.f;
+    memset(out_diag_c, 0, sizeof(float) * D_act);
+    memset(out_mu_x, 0, sizeof(float) * D_act);
+    memset(out_rhs8, 0, sizeof(float) * (size_t)D_act * 8);
+    #pragma omp parallel num_threads(4)
+    {
+        int tid = omp_get_thread_num(), n_th = omp_get_num_threads();
+        int c_lo = (int)(((int64_t)tid * D_act) / n_th);
+        int c_hi = (int)(((int64_t)(tid + 1) * D_act) / n_th);
+        if (tid > 0) c_lo = (c_lo + 15) & ~15;
+        if (tid + 1 < n_th) c_hi = (c_hi + 15) & ~15;
+        if (c_lo < c_hi) {
+            for (int r = 0; r < N_rows; ++r) {
+                int i = active_rows[r];
+                int64_t a = indptr[i], b = indptr[i + 1];
+                int64_t pos = a + (std::lower_bound(indices + a, indices + b, c_lo) - (indices + a));
+                if (pos < b && indices[pos] < c_hi) {
+                    __m256 vy = _mm256_loadu_ps(Y8_centered + (size_t)i * 8);
+                    for (; pos < b; ++pos) {
+                        int32_t col = indices[pos];
+                        if (col >= c_hi) break;
+                        float x = (float)data_u16[pos] * inv65k;
+                        out_diag_c[col] += x * x;
+                        out_mu_x[col] += x;
+                        float* dst = out_rhs8 + (size_t)col * 8;
+                        _mm256_storeu_ps(dst, _mm256_fmadd_ps(_mm256_set1_ps(x), vy, _mm256_loadu_ps(dst)));
+                    }
+                }
+            }
+            float invN = 1.f / (float)N_rows;
+            for (int c = c_lo; c < c_hi; ++c) {
+                float mu = out_mu_x[c] * invN;
+                out_mu_x[c] = mu;
+                out_diag_c[c] = std::max(0.f, out_diag_c[c] - (float)N_rows * mu * mu);
+            }
+        }
+    }
+}
+
+extern "C" void csr_ata8_centered_cpp(
+    const int64_t* indptr, const int32_t* indices, const uint16_t* data_u16,
+    const int32_t* active_rows, int N_rows, int D_act,
+    const float* mu_x, const float* P8, const float* lam_pen, float* U8_buf, float* out_AP8
+) {
+    const float inv65k = 1.f / 65535.f;
+    double pbar_d[8] = {0};
+    #pragma omp parallel num_threads(4)
+    {
+        double lp[8] = {0};
+        #pragma omp for schedule(static)
+        for (int c = 0; c < D_act; ++c) {
+            double m = (double)mu_x[c];
+            const float* p = P8 + (size_t)c * 8;
+            for (int k = 0; k < 8; ++k) lp[k] += m * (double)p[k];
+        }
+        #pragma omp critical
+        { for (int k = 0; k < 8; ++k) pbar_d[k] += lp[k]; }
+    }
+    alignas(32) float pbar_f[8];
+    for (int k = 0; k < 8; ++k) pbar_f[k] = (float)pbar_d[k];
+    __m256 vpbar = _mm256_load_ps(pbar_f);
+
+    double usum_d[8] = {0};
+    #pragma omp parallel num_threads(4)
+    {
+        double lu[8] = {0};
+        alignas(32) float tmp_u[8];
+        #pragma omp for schedule(static)
+        for (int r = 0; r < N_rows; ++r) {
+            int i = active_rows[r];
+            __m256 acc = _mm256_sub_ps(_mm256_setzero_ps(), vpbar);
+            for (int64_t pos = indptr[i]; pos < indptr[i + 1]; ++pos) {
+                float x = (float)data_u16[pos] * inv65k;
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(x), _mm256_loadu_ps(P8 + (size_t)indices[pos] * 8), acc);
+            }
+            _mm256_storeu_ps(U8_buf + (size_t)r * 8, acc);
+            _mm256_store_ps(tmp_u, acc);
+            for (int k = 0; k < 8; ++k) lu[k] += (double)tmp_u[k];
+        }
+        #pragma omp critical
+        { for (int k = 0; k < 8; ++k) usum_d[k] += lu[k]; }
+    }
+    alignas(32) float usum_f[8];
+    for (int k = 0; k < 8; ++k) usum_f[k] = (float)usum_d[k];
+    __m256 vusum = _mm256_load_ps(usum_f);
+
+    #pragma omp parallel num_threads(4)
+    {
+        int tid = omp_get_thread_num(), n_th = omp_get_num_threads();
+        int c_lo = (int)(((int64_t)tid * D_act) / n_th);
+        int c_hi = (int)(((int64_t)(tid + 1) * D_act) / n_th);
+        if (tid > 0) c_lo = (c_lo + 15) & ~15;
+        if (tid + 1 < n_th) c_hi = (c_hi + 15) & ~15;
+        if (c_lo < c_hi) {
+            for (int c = c_lo; c < c_hi; ++c) {
+                __m256 vp = _mm256_loadu_ps(P8 + (size_t)c * 8);
+                _mm256_storeu_ps(out_AP8 + (size_t)c * 8, _mm256_fnmadd_ps(_mm256_set1_ps(mu_x[c]), vusum, _mm256_mul_ps(_mm256_set1_ps(lam_pen[c]), vp)));
+            }
+            for (int r = 0; r < N_rows; ++r) {
+                int i = active_rows[r];
+                int64_t a = indptr[i], b = indptr[i + 1];
+                int64_t pos = a + (std::lower_bound(indices + a, indices + b, c_lo) - (indices + a));
+                if (pos < b && indices[pos] < c_hi) {
+                    __m256 vu = _mm256_loadu_ps(U8_buf + (size_t)r * 8);
+                    for (; pos < b; ++pos) {
+                        int32_t col = indices[pos];
+                        if (col >= c_hi) break;
+                        float x = (float)data_u16[pos] * inv65k;
+                        float* dst = out_AP8 + (size_t)col * 8;
+                        _mm256_storeu_ps(dst, _mm256_fmadd_ps(_mm256_set1_ps(x), vu, _mm256_loadu_ps(dst)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" void csr_matvec8_cpp(
+    const int64_t* indptr, const int32_t* indices, const uint16_t* data_u16,
+    const int32_t* rows, int N_rows, const float* W8, const float* bias8, float* out_pred8
+) {
+    const float inv65k = 1.f / 65535.f;
+    __m256 vb = _mm256_loadu_ps(bias8);
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < N_rows; ++r) {
+        int i = rows[r];
+        __m256 acc = vb;
+        for (int64_t pos = indptr[i]; pos < indptr[i + 1]; ++pos) {
+            float x = (float)data_u16[pos] * inv65k;
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(x), _mm256_loadu_ps(W8 + (size_t)indices[pos] * 8), acc);
+        }
+        _mm256_storeu_ps(out_pred8 + (size_t)r * 8, acc);
+    }
+}
+
+// ============================================================================
+// C. ENGINE K: Mega11-DualSummitMaxPool-v2
+// ============================================================================
+struct LocalHash32K_MK {
+    uint32_t keys[32768];
+    int32_t  vals[32768];
+    int      used[32768];
+    int      n_used;
+    void init() { memset(keys, 0xFF, sizeof(keys)); n_used = 0; }
+    inline void add(uint32_t fid, int32_t w_fp) {
+        if (w_fp <= 0) return;
+        uint32_t h = (fid * 2654435761u) & 32767u;
+        while (true) {
+            uint32_t k = keys[h];
+            if (k == fid) { vals[h] += w_fp; return; }
+            if (k == 0xFFFFFFFFu) { keys[h] = fid; vals[h] = w_fp; used[n_used++] = (int)h; return; }
+            h = (h + 1u) & 32767u;
+        }
+    }
+    void clear_fast() { for (int i = 0; i < n_used; ++i) keys[used[i]] = 0xFFFFFFFFu; n_used = 0; }
+};
+
+struct MKTables {
+    const int32_t *c3, *c4, *c5, *c6, *c7, *c8, *c9, *c10, *c11;
+    const uint64_t *m6, *m7, *m8;
+    const int32_t  *s6, *s7, *s8;
+};
+
+static inline void scan_seq_mk(const uint8_t* sf, const uint8_t* sr, int L, const MKTables& tb, LocalHash32K_MK& ht) {
+    const uint32_t O_3 = 0u, O_4 = 32u, O_5 = 168u, O_6 = 680u, O_7 = 2760u, O_8 = 10952u, O_9 = 43848u;
+    const uint32_t O_10 = 174920u, O_11 = 699720u, O_G6 = 2796872u, O_G7 = 2809352u, O_G8 = 2850312u;
+    for (int st = 0; st < 2; ++st) {
+        const uint8_t* s = st ? sr : sf;
+        uint64_t c = 0ULL; int vr = 0;
+        for (int p = 0; p < L; ++p) {
+            uint8_t b = s[p];
+            if (b > 3) { vr = 0; c = 0ULL; continue; }
+            c = (c << 2) | (uint64_t)b; vr++;
+            if (vr >= 3)  ht.add(O_3 + (uint32_t)tb.c3[c & 0x3FULL], 16384);
+            if (vr >= 4)  ht.add(O_4 + (uint32_t)tb.c4[c & 0xFFULL], 16384);
+            if (vr >= 5)  ht.add(O_5 + (uint32_t)tb.c5[c & 0x3FFULL], 16384);
+            if (vr >= 6)  ht.add(O_6 + (uint32_t)tb.c6[c & 0xFFFULL], 16384);
+            if (vr >= 7)  ht.add(O_7 + (uint32_t)tb.c7[c & 0x3FFFULL], 16384);
+            if (vr >= 8)  ht.add(O_8 + (uint32_t)tb.c8[c & 0xFFFFULL], 16384);
+            if (vr >= 9)  ht.add(O_9 + (uint32_t)tb.c9[c & 0x3FFFFULL], 16384);
+            if (vr >= 10) { int id10 = tb.c10[c & 0xFFFFFULL];  if (id10 >= 0) ht.add(O_10 + (uint32_t)id10, 16384); }
+            if (vr >= 11) { int id11 = tb.c11[c & 0x3FFFFFULL]; if (id11 >= 0) ht.add(O_11 + (uint32_t)id11, 16384); }
+            for (int m = 0; m < 6; ++m) if (vr >= tb.s6[m]) ht.add(O_G6 + (uint32_t)m * 2080u + (uint32_t)tb.c6[_pext_u64(c, tb.m6[m])], 16384);
+            for (int m = 0; m < 5; ++m) if (vr >= tb.s7[m]) ht.add(O_G7 + (uint32_t)m * 8192u + (uint32_t)tb.c7[_pext_u64(c, tb.m7[m])], 16384);
+            for (int m = 0; m < 7; ++m) if (vr >= tb.s8[m]) { int id8 = tb.c8[_pext_u64(c, tb.m8[m])]; if (id8 >= 0) ht.add(O_G8 + (uint32_t)m * 32896u + (uint32_t)id8, 16384); }
+        }
+    }
+}
+
+extern "C" void mk_eval_lin16_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c3, const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10, const int32_t* c11,
+    const uint64_t* m6, const int32_t* s6, const uint64_t* m7, const int32_t* s7, const uint64_t* m8, const int32_t* s8,
+    const int32_t* remap, const float* feat_scale, const float* W16, const float* b16, float* out_H16
+) {
+    MKTables tb = {c3, c4, c5, c6, c7, c8, c9, c10, c11, m6, m7, m8, s6, s7, s8};
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel
+    {
+        LocalHash32K_MK* ht = new LocalHash32K_MK();
+        ht->init();
+        std::vector<HashEntryColVal> row_e;
+        row_e.reserve(6000);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht->clear_fast();
+            row_e.clear();
+            scan_seq_mk(seq + (size_t)i * L, rc + (size_t)i * L, L, tb, *ht);
+            for (int u = 0; u < ht->n_used; ++u) {
+                int sl = ht->used[u];
+                int32_t col = remap[ht->keys[sl]];
+                if (col >= 0) row_e.push_back({col, log1pf((float)ht->vals[sl] * inv16k) * feat_scale[col]});
+            }
+            dot_quant16_sorted(row_e, 16.0, W16, b16, out_H16 + (size_t)i * 16);
+        }
+        delete ht;
+    }
+}
+
+extern "C" void mk_build_csr_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c3, const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10, const int32_t* c11,
+    const uint64_t* m6, const int32_t* s6, const uint64_t* m7, const int32_t* s7, const uint64_t* m8, const int32_t* s8,
+    int mode, int32_t* out_arr, const int32_t* remap, const float* feat_scale,
+    const int64_t* indptr, int32_t* indices, uint16_t* data_u16, int V_raw
+) {
+    MKTables tb = {c3, c4, c5, c6, c7, c8, c9, c10, c11, m6, m7, m8, s6, s7, s8};
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel
+    {
+        LocalHash32K_MK* ht = new LocalHash32K_MK();
+        ht->init();
+        std::vector<int32_t> l_df;
+        if (mode == 0) l_df.assign(V_raw, 0);
+        std::vector<HashEntryColVal> row_e;
+        if (mode == 2) row_e.reserve(6000);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht->clear_fast();
+            scan_seq_mk(seq + (size_t)i * L, rc + (size_t)i * L, L, tb, *ht);
+            if (mode == 0) {
+                for (int u = 0; u < ht->n_used; ++u) l_df[ht->keys[ht->used[u]]] += 1;
+            } else if (mode == 1) {
+                int cnt = 0;
+                for (int u = 0; u < ht->n_used; ++u) if (remap[ht->keys[ht->used[u]]] >= 0) cnt++;
+                out_arr[i] = cnt;
+            } else {
+                row_e.clear();
+                double nm2 = 16.0;
+                for (int u = 0; u < ht->n_used; ++u) {
+                    int sl = ht->used[u];
+                    int32_t col = remap[ht->keys[sl]];
+                    if (col >= 0) {
+                        float v = log1pf((float)ht->vals[sl] * inv16k) * feat_scale[col];
+                        row_e.push_back({col, v});
+                        nm2 += (double)v * (double)v;
+                    }
+                }
+                std::sort(row_e.begin(), row_e.end(), [](const HashEntryColVal& a, const HashEntryColVal& b) { return a.col < b.col; });
+                float inv_n = (float)(1.0 / sqrt(nm2));
+                int64_t off = indptr[i];
+                for (size_t k = 0; k < row_e.size(); ++k) {
+                    indices[off + k] = row_e[k].col;
+                    int q = (int)lrintf(row_e[k].val * inv_n * 65535.f);
+                    data_u16[off + k] = (uint16_t)std::max(0, std::min(65535, q));
+                }
+            }
+        }
+        if (mode == 0) {
+            #pragma omp critical
+            { for (int c = 0; c < V_raw; ++c) out_arr[c] += l_df[c]; }
+        }
+        delete ht;
+    }
+}
+
+extern "C" void extract_dual_29_69_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c3, const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10, const int32_t* c11,
+    const uint64_t* m6, const int32_t* s6, const uint64_t* m7, const int32_t* s7, const uint64_t* m8, const int32_t* s8,
+    const int32_t* remap, const float* feat_scale, const float* W8,
+    const float* lL, const float* lM256, const float* lR, const float* mu_pot, int M_pwm,
+    const float* P_pwm12,
+    float* out_F256, float* out_E45, float* out_O45, float* out_E19, float* out_O19
+) {
+    const uint32_t O_3 = 0u, O_4 = 32u, O_5 = 168u, O_6 = 680u, O_7 = 2760u, O_8 = 10952u, O_9 = 43848u;
+    const uint32_t O_10 = 174920u, O_11 = 699720u, O_G6 = 2796872u, O_G7 = 2809352u, O_G8 = 2850312u;
+    const int Wp = L - 11;
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < N; ++i) {
+        const uint8_t* sf = seq + (size_t)i * L;
+        const uint8_t* sr = rc  + (size_t)i * L;
+        double Ed[8][256];
+        memset(Ed, 0, sizeof(Ed));
+        for (int st = 0; st < 2; ++st) {
+            const uint8_t* s = st ? sr : sf;
+            uint64_t c = 0ULL; int vr = 0;
+            for (int p = 0; p < L; ++p) {
+                uint8_t b = s[p];
+                if (b > 3) { vr = 0; c = 0ULL; continue; }
+                c = (c << 2) | (uint64_t)b; vr++;
+                auto add_bp = [&](uint32_t raw_id, int spn) {
+                    int32_t col = remap[raw_id];
+                    if (col < 0) return;
+                    const float* wv = W8 + (size_t)col * 8;
+                    int p2 = 2 * p - (spn - 1);
+                    int c1 = p2 >> 1, c2 = (p2 + 1) >> 1;
+                    int q1 = st ? (L - 1 - c1) : c1, q2 = st ? (L - 1 - c2) : c2;
+                    if (spn >= 10) {
+                        double sc = 0.25 * (double)feat_scale[col] * 22.0;
+                        int aL = p - spn + 2, aR = p - 1;
+                        int qL = st ? (L - 1 - aL) : aL, qR = st ? (L - 1 - aR) : aR;
+                        for (int ch = 0; ch < 8; ++ch) {
+                            double v = sc * (double)wv[ch];
+                            Ed[ch][qL] += v; Ed[ch][q1] += v; Ed[ch][q2] += v; Ed[ch][qR] += v;
+                        }
+                    } else {
+                        double sc = 0.5 * (double)feat_scale[col] * 22.0;
+                        for (int ch = 0; ch < 8; ++ch) {
+                            double v = sc * (double)wv[ch];
+                            Ed[ch][q1] += v; Ed[ch][q2] += v;
+                        }
+                    }
+                };
+                if (vr >= 3)  add_bp(O_3 + (uint32_t)c3[c & 0x3FULL], 3);
+                if (vr >= 4)  add_bp(O_4 + (uint32_t)c4[c & 0xFFULL], 4);
+                if (vr >= 5)  add_bp(O_5 + (uint32_t)c5[c & 0x3FFULL], 5);
+                if (vr >= 6)  add_bp(O_6 + (uint32_t)c6[c & 0xFFFULL], 6);
+                if (vr >= 7)  add_bp(O_7 + (uint32_t)c7[c & 0x3FFFULL], 7);
+                if (vr >= 8)  add_bp(O_8 + (uint32_t)c8[c & 0xFFFFULL], 8);
+                if (vr >= 9)  add_bp(O_9 + (uint32_t)c9[c & 0x3FFFFULL], 9);
+                if (vr >= 10) { int id10 = c10[c & 0xFFFFFULL];  if (id10 >= 0) add_bp(O_10 + (uint32_t)id10, 10); }
+                if (vr >= 11) { int id11 = c11[c & 0x3FFFFFULL]; if (id11 >= 0) add_bp(O_11 + (uint32_t)id11, 11); }
+                for (int m = 0; m < 6; ++m) if (vr >= s6[m]) add_bp(O_G6 + (uint32_t)m * 2080u + (uint32_t)c6[_pext_u64(c, m6[m])], s6[m]);
+                for (int m = 0; m < 5; ++m) if (vr >= s7[m]) add_bp(O_G7 + (uint32_t)m * 8192u + (uint32_t)c7[_pext_u64(c, m7[m])], s7[m]);
+                for (int m = 0; m < 7; ++m) if (vr >= s8[m]) { int id8 = c8[_pext_u64(c, m8[m])]; if (id8 >= 0) add_bp(O_G8 + (uint32_t)m * 32896u + (uint32_t)id8, s8[m]); }
+            }
+        }
+
+        uint16_t lf[240], mf[240], rf[240], lr[240], mr[240], rr[240];
+        int16_t c6_s[2][250];
+        for (int st = 0; st < 2; ++st) {
+            for (int p = 0; p <= L - 6; ++p) c6_s[st][p] = -1;
+            const uint8_t* s = st ? sr : sf;
+            int cc = 0, vv = 0;
+            for (int p = 0; p < L; ++p) {
+                if (s[p] > 3) { vv = 0; cc = 0; }
+                else { cc = ((cc << 2) | s[p]) & 0xFFF; if (++vv >= 6) c6_s[st][p - 5] = (int16_t)cc; }
+            }
+        }
+        for (int p = 0; p < Wp; ++p) {
+            int q = Wp - 1 - p;
+            int a = c6_s[0][p], b = c6_s[0][p+6], cv = c6_s[1][q], dv = c6_s[1][q+6];
+            if (a >= 0 && b >= 0 && cv >= 0 && dv >= 0) {
+                lf[p] = (uint16_t)a; rf[p] = (uint16_t)b; mf[p] = (uint16_t)(((a & 15) << 4) | (b >> 8));
+                lr[p] = (uint16_t)cv; rr[p] = (uint16_t)dv; mr[p] = (uint16_t)(((cv & 15) << 4) | (dv >> 8));
+            } else {
+                lf[p] = rf[p] = lr[p] = rr[p] = 4096; mf[p] = mr[p] = 256;
+            }
+        }
+
+        double Occ[12][256], Pol[12][256];
+        memset(Occ, 0, sizeof(Occ)); memset(Pol, 0, sizeof(Pol));
+        for (int m = 0; m < M_pwm; ++m) {
+            const float* tL = lL + (size_t)m * 4097;
+            const float* tM = lM256 + (size_t)m * 257;
+            const float* tR = lR + (size_t)m * 4097;
+            const float* pm = P_pwm12 + (size_t)m * 12;
+            const float pot = mu_pot[m], thr = pot - 1.75f;
+            for (int p = 0; p < Wp; ++p) {
+                float efp = tL[lf[p]] + tM[mf[p]] + tR[rf[p]];
+                float erp = tL[lr[p]] + tM[mr[p]] + tR[rr[p]];
+                if (efp > thr || erp > thr) {
+                    float zf = (efp > thr) ? fexp_v2(1.15f * (efp - pot)) : 0.f;
+                    float zr = (erp > thr) ? fexp_v2(1.15f * (erp - pot)) : 0.f;
+                    double tot = 0.5 * (double)(zf + zr) / (1.0 + (double)(zf + zr));
+                    double dif = 0.5 * (double)(zf - zr) / (1.0 + (double)(zf + zr));
+                    int c1 = p + 5, c2 = p + 6;
+                    for (int ch = 0; ch < 12; ++ch) {
+                        double wc = (double)pm[ch];
+                        Occ[ch][c1] += tot * wc; Occ[ch][c2] += tot * wc;
+                        Pol[ch][c1] += dif * wc; Pol[ch][c2] += dif * wc;
+                    }
+                }
+            }
+        }
+
+        double GC_bp[256] = {0}, PAT_bp[256] = {0};
+        for (int p = 0; p < L; ++p) if (sf[p] == 1 || sf[p] == 2) GC_bp[p] = 1.0;
+        for (int p = 0; p <= L - 4; ++p) {
+            bool allA = (sf[p]==0 && sf[p+1]==0 && sf[p+2]==0 && sf[p+3]==0);
+            bool allT = (sf[p]==3 && sf[p+1]==3 && sf[p+2]==3 && sf[p+3]==3);
+            if (allA || allT) for (int d = 0; d < 4; ++d) PAT_bp[p + d] += 0.25;
+        }
+
+        float* f256 = out_F256 + (size_t)i * 256;
+        memset(f256, 0, sizeof(float) * 256);
+        int fi = 0;
+        const int ws4[4] = {15, 29, 53, 91};
+        for (int ch = 0; ch < 8; ++ch) {
+            for (int wi = 0; wi < 4; ++wi) {
+                int W = ws4[wi], hw = W / 2, nw = L - W + 1;
+                float win[256], mx = -1e9f, mn = 1e9f;
+                for (int q = 0; q < nw; ++q) {
+                    double sw = Ed[ch][q + hw];
+                    for (int k = 0; k < hw; ++k) sw += Ed[ch][q + k] + Ed[ch][q + W - 1 - k];
+                    win[q] = (float)sw;
+                    if (win[q] > mx) mx = win[q];
+                    if (win[q] < mn) mn = win[q];
+                }
+                int hc = nw / 2;
+                double lse_s = (nw & 1) ? exp(std::max(-14.0, std::min(14.0, 3.0 * (double)(win[hc] - mx)))) : 0.0;
+                double lse_m = (nw & 1) ? exp(std::max(-14.0, std::min(14.0, 1.2 * (double)(win[hc] - mx)))) : 0.0;
+                double tot_s = (nw & 1) ? (double)win[hc] : 0.0;
+                for (int q = 0; q < hc; ++q) {
+                    float v1 = win[q], v2 = win[nw - 1 - q];
+                    tot_s += (double)v1 + (double)v2;
+                    lse_s += exp(std::max(-14.0, std::min(14.0, 3.0 * (double)(v1 - mx)))) + exp(std::max(-14.0, std::min(14.0, 3.0 * (double)(v2 - mx))));
+                    lse_m += exp(std::max(-14.0, std::min(14.0, 1.2 * (double)(v1 - mx)))) + exp(std::max(-14.0, std::min(14.0, 1.2 * (double)(v2 - mx))));
+                }
+                float best2 = mx, pref = -1e9f;
+                for (int q = 0; q < nw; ++q) {
+                    if (q >= W && win[q - W] > pref) pref = win[q - W];
+                    if (q >= W && pref + win[q] > best2) best2 = pref + win[q];
+                }
+                int c_lo = nw / 4, c_hi = nw - c_lo;
+                double sc_c = 0.0;
+                for (int q = c_lo; q < c_hi; ++q) sc_c += (double)win[q];
+                f256[fi++] = mx; f256[fi++] = mn; f256[fi++] = std::max(0.f, best2 - mx);
+                f256[fi++] = mx + (float)(log(lse_s + 1e-8) / 3.0);
+                f256[fi++] = mx + (float)(log(lse_m + 1e-8) / 1.2);
+                f256[fi++] = (float)(tot_s / (double)nw);
+                f256[fi++] = (float)(sc_c / (double)std::max(1, c_hi - c_lo) - (tot_s - sc_c) / (double)std::max(1, nw - (c_hi - c_lo)));
+                f256[fi++] = mx - (float)(tot_s / (double)nw);
+            }
+        }
+
+        for (int u = 0; u < 45; ++u) {
+            int s0 = 5 * u;
+            float* eo = out_E45 + ((size_t)i * 45 + u) * 48;
+            float* oo = out_O45 + ((size_t)i * 45 + u) * 32;
+            for (int ch = 0; ch < 8; ++ch) {
+                double vc = Ed[ch][s0 + 14];
+                double stot = vc, spos = (vc > 0.0 ? vc : 0.0), sneg = (vc < 0.0 ? -vc : 0.0), sc11 = vc, dip = 0.0;
+                for (int k = 0; k < 14; ++k) {
+                    double a = Ed[ch][s0 + k], b = Ed[ch][s0 + 28 - k];
+                    stot += a + b;
+                    spos += (a > 0.0 ? a : 0.0) + (b > 0.0 ? b : 0.0);
+                    sneg += (a < 0.0 ? -a : 0.0) + (b < 0.0 ? -b : 0.0);
+                    if (k >= 9) sc11 += a + b;
+                    dip += a - b;
+                }
+                eo[ch] = (float)(stot * (1.0 / 29.0) * 10.0);
+                eo[8 + ch] = (float)(spos * (1.0 / 29.0) * 10.0);
+                eo[16 + ch] = (float)(sneg * (1.0 / 29.0) * 10.0);
+                eo[24 + ch] = (float)(sc11 * (1.0 / 11.0) * 10.0);
+                oo[ch] = (float)(dip * (1.0 / 14.0) * 10.0);
+            }
+            for (int k = 0; k < 12; ++k) {
+                double oc = Occ[k][s0 + 14], od_v = 0.0, pl = Pol[k][s0 + 14];
+                for (int d = 0; d < 14; ++d) {
+                    oc += Occ[k][s0 + d] + Occ[k][s0 + 28 - d];
+                    od_v += Occ[k][s0 + d] - Occ[k][s0 + 28 - d];
+                    pl += Pol[k][s0 + d] + Pol[k][s0 + 28 - d];
+                }
+                eo[32 + k] = (float)(oc * (1.0 / 29.0) * 6.0);
+                oo[8 + k] = (float)(od_v * (1.0 / 14.0) * 6.0);
+                oo[20 + k] = (float)(pl * (1.0 / 29.0) * 6.0);
+            }
+            double gc_s = GC_bp[s0 + 14], pat_s = PAT_bp[s0 + 14], cpg_s = 0.0, at_s = 0.0;
+            for (int d = 0; d < 14; ++d) { gc_s += GC_bp[s0 + d] + GC_bp[s0 + 28 - d]; pat_s += PAT_bp[s0 + d] + PAT_bp[s0 + 28 - d]; }
+            for (int d = 0; d < 28; ++d) {
+                uint8_t b0 = sf[s0 + d], b1 = sf[s0 + d + 1];
+                if (b0 == 1 && b1 == 2) cpg_s += 1.0;
+                if ((b0 == 0 && b1 == 3) || (b0 == 3 && b1 == 0)) at_s += 1.0;
+            }
+            eo[44] = (float)(gc_s / 29.0); eo[45] = (float)(pat_s / 29.0); eo[46] = (float)(cpg_s / 28.0); eo[47] = (float)(at_s / 28.0);
+        }
+
+        for (int v = 0; v < 19; ++v) {
+            int s0 = 10 * v;
+            float* eo = out_E19 + ((size_t)i * 19 + v) * 64;
+            float* oo = out_O19 + ((size_t)i * 19 + v) * 40;
+            for (int ch = 0; ch < 8; ++ch) {
+                double vc = Ed[ch][s0 + 34];
+                double stot = vc, spos = (vc > 0.0 ? vc : 0.0), sneg = (vc < 0.0 ? -vc : 0.0), sc25 = vc;
+                double d_out = 0.0, d_in = 0.0;
+                for (int k = 0; k < 34; ++k) {
+                    double a = Ed[ch][s0 + k], b = Ed[ch][s0 + 68 - k];
+                    stot += a + b;
+                    spos += (a > 0.0 ? a : 0.0) + (b > 0.0 ? b : 0.0);
+                    sneg += (a < 0.0 ? -a : 0.0) + (b < 0.0 ? -b : 0.0);
+                    if (k >= 22) sc25 += a + b;
+                    if (k < 22)  d_out += a - b;
+                    else         d_in  += a - b;
+                }
+                double s109 = vc; int n109 = 1;
+                for (int d = 1; d <= 54; ++d) {
+                    int pL = s0 + 34 - d, pR = s0 + 34 + d;
+                    bool okL = (pL >= 0 && pL < L), okR = (pR >= 0 && pR < L);
+                    if (okL && okR) { s109 += Ed[ch][pL] + Ed[ch][pR]; n109 += 2; }
+                    else if (okL)   { s109 += Ed[ch][pL]; n109 += 1; }
+                    else if (okR)   { s109 += Ed[ch][pR]; n109 += 1; }
+                }
+                eo[ch] = (float)(stot * (1.0 / 69.0) * 10.0);
+                eo[8 + ch] = (float)(spos * (1.0 / 69.0) * 10.0);
+                eo[16 + ch] = (float)(sneg * (1.0 / 69.0) * 10.0);
+                eo[24 + ch] = (float)(sc25 * (1.0 / 25.0) * 10.0);
+                eo[32 + ch] = (float)(s109 / (double)n109 * 10.0);
+                oo[ch] = (float)(d_out * (1.0 / 22.0) * 10.0);
+                oo[8 + ch] = (float)(d_in * (1.0 / 12.0) * 10.0);
+            }
+            for (int ch = 0; ch < 4; ++ch) {
+                double pL = 0.0, pR = 0.0, nL = 0.0, nR = 0.0;
+                for (int k = 0; k < 34; ++k) {
+                    double a = Ed[ch][s0 + k], b = Ed[ch][s0 + 68 - k];
+                    if (a > 0.0) pL += a; else nL += -a;
+                    if (b > 0.0) pR += b; else nR += -b;
+                }
+                eo[40 + 2 * ch] = (float)log1p(pL * pR);
+                eo[40 + 2 * ch + 1] = (float)log1p((pL + pR) * (nL + nR));
+            }
+            for (int k = 0; k < 12; ++k) {
+                double oc = Occ[k][s0 + 34], od_v = 0.0, pl = Pol[k][s0 + 34];
+                for (int d = 0; d < 34; ++d) {
+                    oc += Occ[k][s0 + d] + Occ[k][s0 + 68 - d];
+                    od_v += Occ[k][s0 + d] - Occ[k][s0 + 68 - d];
+                    pl += Pol[k][s0 + d] + Pol[k][s0 + 68 - d];
+                }
+                eo[48 + k] = (float)(oc * (1.0 / 69.0) * 6.0);
+                oo[16 + k] = (float)(od_v * (1.0 / 34.0) * 6.0);
+                oo[28 + k] = (float)(pl * (1.0 / 69.0) * 6.0);
+            }
+            double gc_s = GC_bp[s0 + 34], pat_s = PAT_bp[s0 + 34], cpg_s = 0.0, at_s = 0.0;
+            for (int d = 0; d < 34; ++d) { gc_s += GC_bp[s0 + d] + GC_bp[s0 + 68 - d]; pat_s += PAT_bp[s0 + d] + PAT_bp[s0 + 68 - d]; }
+            for (int d = 0; d < 68; ++d) {
+                uint8_t b0 = sf[s0 + d], b1 = sf[s0 + d + 1];
+                if (b0 == 1 && b1 == 2) cpg_s += 1.0;
+                if ((b0 == 0 && b1 == 3) || (b0 == 3 && b1 == 0)) at_s += 1.0;
+            }
+            eo[60] = (float)(gc_s / 69.0); eo[61] = (float)(pat_s / 69.0); eo[62] = (float)(cpg_s / 68.0); eo[63] = (float)(at_s / 68.0);
+        }
+    }
+}
+
+extern "C" void pool_oddwin_summit_cpp(
+    const float* dot_E, const float* dot_O, const float* w_n2, const float* c_n2,
+    int B, int W_cnt, int K, float g_r1, float g_r2, int mode_2way, float* out_feat
+) {
+    const int k_ac2 = (K * 7) / 12, k_rb1 = (K * 19) / 24;
+    const float b1 = (mode_2way ? 10.0f : 9.0f), ib1 = 1.0f / b1;
+    const float b2 = 2.6f, ib2 = 1.0f / 2.6f;
+    const double lw = log((double)W_cnt);
+    const int hc = W_cnt / 2, c_lo = W_cnt / 3;
+    const int n_core = W_cnt - 2 * c_lo, n_flnk = 2 * c_lo;
+    const int stride_out = (mode_2way ? 2 : 4) * K;
+
+    #pragma omp parallel
+    {
+        std::vector<float> act((size_t)W_cnt * K);
+        #pragma omp for schedule(static)
+        for (int b = 0; b < B; ++b) {
+            for (int w = 0; w < W_cnt; ++w) {
+                int idx = b * W_cnt + w;
+                float x2 = w_n2[idx], xn = sqrtf(x2 + 1e-8f);
+                const float* de = dot_E + (size_t)idx * K;
+                const float* d_o = dot_O + (size_t)idx * K;
+                float* aw = act.data() + w * K;
+                for (int k = 0; k < k_ac2; ++k) {
+                    float cn = sqrtf(c_n2[k] + 1e-8f), inv = 1.f / (xn * cn + 1e-6f);
+                    aw[k] = 0.5f * xn * cn * (arccos2_lut_fast((de[k] + d_o[k]) * inv) + arccos2_lut_fast((de[k] - d_o[k]) * inv));
+                }
+                for (int k = k_ac2; k < K; ++k) {
+                    float g = (k < k_rb1) ? g_r1 : g_r2;
+                    float df2 = std::max(0.f, x2 + c_n2[k] - 2.f * (de[k] + d_o[k]));
+                    float dr2 = std::max(0.f, x2 + c_n2[k] - 2.f * (de[k] - d_o[k]));
+                    aw[k] = 0.5f * (fexp_v2(-g * df2) + fexp_v2(-g * dr2));
+                }
+            }
+            float* o1 = out_feat + (size_t)b * stride_out;
+            float* o2 = o1 + K; float* o3 = o1 + 2 * K; float* o4 = o1 + 3 * K;
+            for (int k = 0; k < K; ++k) {
+                float mx = -1e30f;
+                for (int w = 0; w < W_cnt; ++w) if (act[w * K + k] > mx) mx = act[w * K + k];
+                float vc = act[hc * K + k];
+                double e1 = (double)fexp_v2(b1 * (vc - mx));
+                double e2s = mode_2way ? 0.0 : (double)fexp_v2(b2 * (vc - mx));
+                double s_core = (double)vc, s_flnk = 0.0;
+                for (int w = 0; w < hc; ++w) {
+                    float vL = act[w * K + k], vR = act[(W_cnt - 1 - w) * K + k];
+                    double pr_s = (double)vL + (double)vR;
+                    e1 += ((double)fexp_v2(b1 * (vL - mx)) + (double)fexp_v2(b1 * (vR - mx)));
+                    if (!mode_2way) e2s += ((double)fexp_v2(b2 * (vL - mx)) + (double)fexp_v2(b2 * (vR - mx)));
+                    if (w >= c_lo) s_core += pr_s; else s_flnk += pr_s;
+                }
+                o1[k] = mx + ib1 * (float)(log(e1) - lw);
+                if (mode_2way) {
+                    o2[k] = (float)((s_core + s_flnk) / (double)W_cnt);
+                } else {
+                    o2[k] = mx + ib2 * (float)(log(e2s) - lw);
+                    o3[k] = (float)((s_core + s_flnk) / (double)W_cnt);
+                    o4[k] = (float)(s_core / (double)n_core - s_flnk / (double)n_flnk);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// D. ENGINE J: Helical32-SummitMaxPool-v2
+// ============================================================================
+struct LocalHash64K {
+    uint32_t keys[65536];
+    int32_t  vals[65536];
+    int      used[65536];
+    int      n_used;
+    void init() { memset(keys, 0xFF, sizeof(keys)); n_used = 0; }
+    inline void add(uint32_t fid, int32_t w_fp) {
+        if (w_fp <= 0) return;
+        uint32_t h = (fid * 2654435761u) & 65535u;
+        while (true) {
+            uint32_t k = keys[h];
+            if (k == fid) { vals[h] += w_fp; return; }
+            if (k == 0xFFFFFFFFu) { keys[h] = fid; vals[h] = w_fp; used[n_used++] = (int)h; return; }
+            h = (h + 1u) & 65535u;
+        }
+    }
+    void clear_fast() { for (int i = 0; i < n_used; ++i) keys[used[i]] = 0xFFFFFFFFu; n_used = 0; }
+};
+
+struct HJTables {
+    const int32_t *c4, *c5, *c6, *c7, *c8, *c9, *c10;
+    const uint64_t *m6s, *m6a, *m7s, *m7a, *m8s, *m8a;
+    const int32_t  *s6s, *s6a, *s7s, *s7a, *s8s, *s8a;
+};
+
+static inline void scan_seq_hj(const uint8_t* sf, const uint8_t* sr, int L, const HJTables& tb, LocalHash64K& ht) {
+    const uint32_t O_4 = 0u, O_5 = 136u, O_6 = 648u, O_7 = 2728u, O_8 = 10920u, O_9 = 43816u, O_10 = 174888u;
+    const uint32_t O_G6S = 699688u, O_G6A = 708008u, O_G7S = 724392u, O_G7A = 740776u, O_G8S = 839080u, O_G8A = 1168040u;
+    for (int st = 0; st < 2; ++st) {
+        const uint8_t* s = st ? sr : sf;
+        uint64_t c = 0ULL; int vr = 0;
+        for (int p = 0; p < L; ++p) {
+            uint8_t b = s[p];
+            if (b > 3) { vr = 0; c = 0ULL; continue; }
+            c = (c << 2) | (uint64_t)b; vr++;
+            if (vr >= 4)  ht.add(O_4 + (uint32_t)tb.c4[c & 0xFFULL], 16384);
+            if (vr >= 5)  ht.add(O_5 + (uint32_t)tb.c5[c & 0x3FFULL], 16384);
+            if (vr >= 6)  ht.add(O_6 + (uint32_t)tb.c6[c & 0xFFFULL], 16384);
+            if (vr >= 7)  ht.add(O_7 + (uint32_t)tb.c7[c & 0x3FFFULL], 16384);
+            if (vr >= 8)  ht.add(O_8 + (uint32_t)tb.c8[c & 0xFFFFULL], 16384);
+            if (vr >= 9)  ht.add(O_9 + (uint32_t)tb.c9[c & 0x3FFFFULL], 16384);
+            if (vr >= 10) { int id10 = tb.c10[c & 0xFFFFFULL]; if (id10 >= 0) ht.add(O_10 + (uint32_t)id10, 16384); }
+            for (int m = 0; m < 4; ++m)  if (vr >= tb.s6s[m]) ht.add(O_G6S + (uint32_t)m * 2080u + (uint32_t)tb.c6[_pext_u64(c, tb.m6s[m])], 16384);
+            for (int m = 0; m < 4; ++m)  if (vr >= tb.s6a[m]) ht.add(O_G6A + (uint32_t)m * 4096u + (uint32_t)_pext_u64(c, tb.m6a[m]), 16384);
+            for (int m = 0; m < 2; ++m)  if (vr >= tb.s7s[m]) ht.add(O_G7S + (uint32_t)m * 8192u + (uint32_t)tb.c7[_pext_u64(c, tb.m7s[m])], 16384);
+            for (int m = 0; m < 6; ++m)  if (vr >= tb.s7a[m]) ht.add(O_G7A + (uint32_t)m * 16384u + (uint32_t)_pext_u64(c, tb.m7a[m]), 16384);
+            for (int m = 0; m < 10; ++m) if (vr >= tb.s8s[m]) { int id8 = tb.c8[_pext_u64(c, tb.m8s[m])]; if (id8 >= 0) ht.add(O_G8S + (uint32_t)m * 32896u + (uint32_t)id8, 16384); }
+            for (int m = 0; m < 6; ++m)  if (vr >= tb.s8a[m]) ht.add(O_G8A + (uint32_t)m * 65536u + (uint32_t)_pext_u64(c, tb.m8a[m]), 16384);
+        }
+    }
+}
+
+extern "C" void hj_eval_lin16_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10,
+    const uint64_t* m6s, const int32_t* s6s, const uint64_t* m6a, const int32_t* s6a,
+    const uint64_t* m7s, const int32_t* s7s, const uint64_t* m7a, const int32_t* s7a,
+    const uint64_t* m8s, const int32_t* s8s, const uint64_t* m8a, const int32_t* s8a,
+    const int32_t* remap, const float* feat_scale, const float* W16, const float* b16, float* out_H16
+) {
+    HJTables tb = {c4, c5, c6, c7, c8, c9, c10, m6s, m6a, m7s, m7a, m8s, m8a, s6s, s6a, s7s, s7a, s8s, s8a};
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel
+    {
+        LocalHash64K* ht = new LocalHash64K();
+        ht->init();
+        std::vector<HashEntryColVal> row_e;
+        row_e.reserve(10000);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht->clear_fast();
+            row_e.clear();
+            scan_seq_hj(seq + (size_t)i * L, rc + (size_t)i * L, L, tb, *ht);
+            for (int u = 0; u < ht->n_used; ++u) {
+                int sl = ht->used[u];
+                int32_t col = remap[ht->keys[sl]];
+                if (col >= 0) row_e.push_back({col, log1pf((float)ht->vals[sl] * inv16k) * feat_scale[col]});
+            }
+            dot_quant16_sorted(row_e, 16.0, W16, b16, out_H16 + (size_t)i * 16);
+        }
+        delete ht;
+    }
+}
+
+extern "C" void hj_build_csr_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10,
+    const uint64_t* m6s, const int32_t* s6s, const uint64_t* m6a, const int32_t* s6a,
+    const uint64_t* m7s, const int32_t* s7s, const uint64_t* m7a, const int32_t* s7a,
+    const uint64_t* m8s, const int32_t* s8s, const uint64_t* m8a, const int32_t* s8a,
+    int mode, int32_t* out_arr, const int32_t* remap, const float* feat_scale,
+    const int64_t* indptr, int32_t* indices, uint16_t* data_u16, int V_raw
+) {
+    HJTables tb = {c4, c5, c6, c7, c8, c9, c10, m6s, m6a, m7s, m7a, m8s, m8a, s6s, s6a, s7s, s7a, s8s, s8a};
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel
+    {
+        LocalHash64K* ht = new LocalHash64K();
+        ht->init();
+        std::vector<int32_t> l_df;
+        if (mode == 0) l_df.assign(V_raw, 0);
+        std::vector<HashEntryColVal> row_e;
+        if (mode == 2) row_e.reserve(10000);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht->clear_fast();
+            scan_seq_hj(seq + (size_t)i * L, rc + (size_t)i * L, L, tb, *ht);
+            if (mode == 0) {
+                for (int u = 0; u < ht->n_used; ++u) l_df[ht->keys[ht->used[u]]] += 1;
+            } else if (mode == 1) {
+                int cnt = 0;
+                for (int u = 0; u < ht->n_used; ++u) if (remap[ht->keys[ht->used[u]]] >= 0) cnt++;
+                out_arr[i] = cnt;
+            } else {
+                row_e.clear();
+                double nm2 = 16.0;
+                for (int u = 0; u < ht->n_used; ++u) {
+                    int sl = ht->used[u];
+                    int32_t col = remap[ht->keys[sl]];
+                    if (col >= 0) {
+                        float v = log1pf((float)ht->vals[sl] * inv16k) * feat_scale[col];
+                        row_e.push_back({col, v});
+                        nm2 += (double)v * (double)v;
+                    }
+                }
+                std::sort(row_e.begin(), row_e.end(), [](const HashEntryColVal& a, const HashEntryColVal& b) { return a.col < b.col; });
+                float inv_n = (float)(1.0 / sqrt(nm2));
+                int64_t off = indptr[i];
+                for (size_t k = 0; k < row_e.size(); ++k) {
+                    indices[off + k] = row_e[k].col;
+                    int q = (int)lrintf(row_e[k].val * inv_n * 65535.f);
+                    data_u16[off + k] = (uint16_t)std::max(0, std::min(65535, q));
+                }
+            }
+        }
+        if (mode == 0) {
+            #pragma omp critical
+            { for (int c = 0; c < V_raw; ++c) out_arr[c] += l_df[c]; }
+        }
+        delete ht;
+    }
+}
+
+extern "C" void extract_26x49_helical_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10,
+    const uint64_t* m6s, const int32_t* s6s, const uint64_t* m6a, const int32_t* s6a,
+    const uint64_t* m7s, const int32_t* s7s, const uint64_t* m7a, const int32_t* s7a,
+    const uint64_t* m8s, const int32_t* s8s, const uint64_t* m8a, const int32_t* s8a,
+    const int32_t* remap, const float* feat_scale, const float* W8,
+    const float* lL, const float* lM256, const float* lR, const float* mu_pot, int M_pwm,
+    const float* P_pwm12, float* out_F256, float* out_E26, float* out_O26
+) {
+    const uint32_t O_4 = 0u, O_5 = 136u, O_6 = 648u, O_7 = 2728u, O_8 = 10920u, O_9 = 43816u, O_10 = 174888u;
+    const uint32_t O_G6S = 699688u, O_G6A = 708008u, O_G7S = 724392u, O_G7A = 740776u, O_G8S = 839080u, O_G8A = 1168040u;
+    const int Wp = L - 11;
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < N; ++i) {
+        const uint8_t* sf = seq + (size_t)i * L;
+        const uint8_t* sr = rc  + (size_t)i * L;
+        double Ed[8][256];
+        memset(Ed, 0, sizeof(Ed));
+        for (int st = 0; st < 2; ++st) {
+            const uint8_t* s = st ? sr : sf;
+            uint64_t c = 0ULL; int vr = 0;
+            for (int p = 0; p < L; ++p) {
+                uint8_t b = s[p];
+                if (b > 3) { vr = 0; c = 0ULL; continue; }
+                c = (c << 2) | (uint64_t)b; vr++;
+                auto add_bp = [&](uint32_t raw_id, int spn) {
+                    int32_t col = remap[raw_id];
+                    if (col < 0) return;
+                    const float* wv = W8 + (size_t)col * 8;
+                    int p2 = 2 * p - (spn - 1);
+                    int c1 = p2 >> 1, c2 = (p2 + 1) >> 1;
+                    int q1 = st ? (L - 1 - c1) : c1, q2 = st ? (L - 1 - c2) : c2;
+                    if (spn >= 11) {
+                        double sc = 0.25 * (double)feat_scale[col] * 22.0;
+                        int aL = p - spn + 2, aR = p - 1;
+                        int qL = st ? (L - 1 - aL) : aL, qR = st ? (L - 1 - aR) : aR;
+                        for (int ch = 0; ch < 8; ++ch) {
+                            double v = sc * (double)wv[ch];
+                            Ed[ch][qL] += v; Ed[ch][q1] += v; Ed[ch][q2] += v; Ed[ch][qR] += v;
+                        }
+                    } else {
+                        double sc = 0.5 * (double)feat_scale[col] * 22.0;
+                        for (int ch = 0; ch < 8; ++ch) {
+                            double v = sc * (double)wv[ch];
+                            Ed[ch][q1] += v; Ed[ch][q2] += v;
+                        }
+                    }
+                };
+                if (vr >= 4)  add_bp(O_4 + (uint32_t)c4[c & 0xFFULL], 4);
+                if (vr >= 5)  add_bp(O_5 + (uint32_t)c5[c & 0x3FFULL], 5);
+                if (vr >= 6)  add_bp(O_6 + (uint32_t)c6[c & 0xFFFULL], 6);
+                if (vr >= 7)  add_bp(O_7 + (uint32_t)c7[c & 0x3FFFULL], 7);
+                if (vr >= 8)  add_bp(O_8 + (uint32_t)c8[c & 0xFFFFULL], 8);
+                if (vr >= 9)  add_bp(O_9 + (uint32_t)c9[c & 0x3FFFFULL], 9);
+                if (vr >= 10) { int id10 = c10[c & 0xFFFFFULL]; if (id10 >= 0) add_bp(O_10 + (uint32_t)id10, 10); }
+                for (int m = 0; m < 4; ++m)  if (vr >= s6s[m]) add_bp(O_G6S + (uint32_t)m * 2080u + (uint32_t)c6[_pext_u64(c, m6s[m])], s6s[m]);
+                for (int m = 0; m < 4; ++m)  if (vr >= s6a[m]) add_bp(O_G6A + (uint32_t)m * 4096u + (uint32_t)_pext_u64(c, m6a[m]), s6a[m]);
+                for (int m = 0; m < 2; ++m)  if (vr >= s7s[m]) add_bp(O_G7S + (uint32_t)m * 8192u + (uint32_t)c7[_pext_u64(c, m7s[m])], s7s[m]);
+                for (int m = 0; m < 6; ++m)  if (vr >= s7a[m]) add_bp(O_G7A + (uint32_t)m * 16384u + (uint32_t)_pext_u64(c, m7a[m]), s7a[m]);
+                for (int m = 0; m < 10; ++m) if (vr >= s8s[m]) { int id8 = c8[_pext_u64(c, m8s[m])]; if (id8 >= 0) add_bp(O_G8S + (uint32_t)m * 32896u + (uint32_t)id8, s8s[m]); }
+                for (int m = 0; m < 6; ++m)  if (vr >= s8a[m]) add_bp(O_G8A + (uint32_t)m * 65536u + (uint32_t)_pext_u64(c, m8a[m]), s8a[m]);
+            }
+        }
+
+        uint16_t lf[240], mf[240], rf[240], lr[240], mr[240], rr[240];
+        int16_t c6_s[2][250];
+        for (int st = 0; st < 2; ++st) {
+            for (int p = 0; p <= L - 6; ++p) c6_s[st][p] = -1;
+            const uint8_t* s = st ? sr : sf;
+            int cc = 0, vv = 0;
+            for (int p = 0; p < L; ++p) {
+                if (s[p] > 3) { vv = 0; cc = 0; }
+                else { cc = ((cc << 2) | s[p]) & 0xFFF; if (++vv >= 6) c6_s[st][p - 5] = (int16_t)cc; }
+            }
+        }
+        for (int p = 0; p < Wp; ++p) {
+            int q = Wp - 1 - p;
+            int a = c6_s[0][p], b = c6_s[0][p+6], c_v = c6_s[1][q], d_v = c6_s[1][q+6];
+            if (a >= 0 && b >= 0 && c_v >= 0 && d_v >= 0) {
+                lf[p] = (uint16_t)a; rf[p] = (uint16_t)b; mf[p] = (uint16_t)(((a & 15) << 4) | (b >> 8));
+                lr[p] = (uint16_t)c_v; rr[p] = (uint16_t)d_v; mr[p] = (uint16_t)(((c_v & 15) << 4) | (d_v >> 8));
+            } else {
+                lf[p] = rf[p] = lr[p] = rr[p] = 4096; mf[p] = mr[p] = 256;
+            }
+        }
+
+        double Occ[12][256], Pol[12][256];
+        memset(Occ, 0, sizeof(Occ)); memset(Pol, 0, sizeof(Pol));
+        for (int m = 0; m < M_pwm; ++m) {
+            const float* tL = lL + (size_t)m * 4097;
+            const float* tM = lM256 + (size_t)m * 257;
+            const float* tR = lR + (size_t)m * 4097;
+            const float* pm = P_pwm12 + (size_t)m * 12;
+            const float pot = mu_pot[m], thr = pot - 1.75f;
+            for (int p = 0; p < Wp; ++p) {
+                float efp = tL[lf[p]] + tM[mf[p]] + tR[rf[p]];
+                float erp = tL[lr[p]] + tM[mr[p]] + tR[rr[p]];
+                if (efp > thr || erp > thr) {
+                    float zf = (efp > thr) ? fexp_v2(1.15f * (efp - pot)) : 0.f;
+                    float zr = (erp > thr) ? fexp_v2(1.15f * (erp - pot)) : 0.f;
+                    double tot = 0.5 * (double)(zf + zr) / (1.0 + (double)(zf + zr));
+                    double dif = 0.5 * (double)(zf - zr) / (1.0 + (double)(zf + zr));
+                    int c1 = p + 5, c2 = p + 6;
+                    for (int ch = 0; ch < 12; ++ch) {
+                        double wc = (double)pm[ch];
+                        Occ[ch][c1] += tot * wc; Occ[ch][c2] += tot * wc;
+                        Pol[ch][c1] += dif * wc; Pol[ch][c2] += dif * wc;
+                    }
+                }
+            }
+        }
+
+        double GC_bp[256] = {0}, PAT_bp[256] = {0};
+        for (int p = 0; p < L; ++p) if (sf[p] == 1 || sf[p] == 2) GC_bp[p] = 1.0;
+        for (int p = 0; p <= L - 4; ++p) {
+            bool allA = (sf[p]==0 && sf[p+1]==0 && sf[p+2]==0 && sf[p+3]==0);
+            bool allT = (sf[p]==3 && sf[p+1]==3 && sf[p+2]==3 && sf[p+3]==3);
+            if (allA || allT) for (int d = 0; d < 4; ++d) PAT_bp[p + d] += 0.25;
+        }
+
+        float* f256 = out_F256 + (size_t)i * 256;
+        memset(f256, 0, sizeof(float) * 256);
+        int fi = 0;
+        const int ws4[4] = {17, 33, 57, 97};
+        for (int ch = 0; ch < 8; ++ch) {
+            for (int wi = 0; wi < 4; ++wi) {
+                int W = ws4[wi], hw = W / 2, nw = L - W + 1;
+                float win[256], mx = -1e9f, mn = 1e9f;
+                for (int q = 0; q < nw; ++q) {
+                    double sw = Ed[ch][q + hw];
+                    for (int k = 0; k < hw; ++k) sw += Ed[ch][q + k] + Ed[ch][q + W - 1 - k];
+                    win[q] = (float)sw;
+                    if (win[q] > mx) mx = win[q];
+                    if (win[q] < mn) mn = win[q];
+                }
+                int hc = nw / 2;
+                double lse_s = (nw & 1) ? exp(std::max(-14.0, std::min(14.0, 2.8 * (double)(win[hc] - mx)))) : 0.0;
+                double lse_m = (nw & 1) ? exp(std::max(-14.0, std::min(14.0, 1.1 * (double)(win[hc] - mx)))) : 0.0;
+                double tot_s = (nw & 1) ? (double)win[hc] : 0.0;
+                for (int q = 0; q < hc; ++q) {
+                    float v1 = win[q], v2 = win[nw - 1 - q];
+                    tot_s += (double)v1 + (double)v2;
+                    lse_s += exp(std::max(-14.0, std::min(14.0, 2.8 * (double)(v1 - mx)))) + exp(std::max(-14.0, std::min(14.0, 2.8 * (double)(v2 - mx))));
+                    lse_m += exp(std::max(-14.0, std::min(14.0, 1.1 * (double)(v1 - mx)))) + exp(std::max(-14.0, std::min(14.0, 1.1 * (double)(v2 - mx))));
+                }
+                float best2 = mx, pref = -1e9f;
+                for (int q = 0; q < nw; ++q) {
+                    if (q >= W && win[q - W] > pref) pref = win[q - W];
+                    if (q >= W && pref + win[q] > best2) best2 = pref + win[q];
+                }
+                int c_lo = nw / 4, c_hi = nw - c_lo;
+                double sc_c = 0.0;
+                for (int q = c_lo; q < c_hi; ++q) sc_c += (double)win[q];
+                f256[fi++] = mx; f256[fi++] = mn; f256[fi++] = std::max(0.f, best2 - mx);
+                f256[fi++] = mx + (float)(log(lse_s + 1e-8) / 2.8);
+                f256[fi++] = mx + (float)(log(lse_m + 1e-8) / 1.1);
+                f256[fi++] = (float)(tot_s / (double)nw);
+                f256[fi++] = (float)(sc_c / (double)std::max(1, c_hi - c_lo) - (tot_s - sc_c) / (double)std::max(1, nw - (c_hi - c_lo)));
+                f256[fi++] = mx - (float)(tot_s / (double)nw);
+            }
+        }
+
+        for (int w = 0; w < 26; ++w) {
+            int s0 = 8 * w;
+            float* eo = out_E26 + ((size_t)i * 26 + w) * 64;
+            float* oo = out_O26 + ((size_t)i * 26 + w) * 40;
+            for (int ch = 0; ch < 8; ++ch) {
+                double vc = Ed[ch][s0 + 24];
+                double stot = vc, spos = (vc > 0.0 ? vc : 0.0), sneg = (vc < 0.0 ? -vc : 0.0), score17 = vc;
+                for (int k = 0; k < 24; ++k) {
+                    double a = Ed[ch][s0 + k], b = Ed[ch][s0 + 48 - k];
+                    stot += a + b;
+                    spos += (a > 0.0 ? a : 0.0) + (b > 0.0 ? b : 0.0);
+                    sneg += (a < 0.0 ? -a : 0.0) + (b < 0.0 ? -b : 0.0);
+                    if (k >= 16) score17 += a + b;
+                }
+                double s81 = vc; int n81 = 1;
+                for (int d = 1; d <= 40; ++d) {
+                    int pL = s0 + 24 - d, pR = s0 + 24 + d;
+                    bool okL = (pL >= 0 && pL < L), okR = (pR >= 0 && pR < L);
+                    if (okL && okR) { s81 += Ed[ch][pL] + Ed[ch][pR]; n81 += 2; }
+                    else if (okL)   { s81 += Ed[ch][pL]; n81 += 1; }
+                    else if (okR)   { s81 += Ed[ch][pR]; n81 += 1; }
+                }
+                double d_out = 0.0, d_in = 0.0;
+                for (int k = 0; k < 16; ++k) d_out += Ed[ch][s0 + k] - Ed[ch][s0 + 48 - k];
+                for (int k = 12; k < 24; ++k) d_in += Ed[ch][s0 + k] - Ed[ch][s0 + 48 - k];
+                eo[ch] = (float)(stot * (1.0 / 49.0) * 10.0);
+                eo[8 + ch] = (float)(spos * (1.0 / 49.0) * 10.0);
+                eo[16 + ch] = (float)(sneg * (1.0 / 49.0) * 10.0);
+                eo[24 + ch] = (float)(score17 * (1.0 / 17.0) * 10.0);
+                eo[32 + ch] = (float)(s81 / (double)n81 * 10.0);
+                oo[ch] = (float)(d_out * (1.0 / 16.0) * 10.0);
+                oo[8 + ch] = (float)(d_in * (1.0 / 12.0) * 10.0);
+            }
+            for (int ch = 0; ch < 4; ++ch) {
+                double pL = 0.0, pR = 0.0, nL = 0.0, nR = 0.0;
+                for (int k = 0; k < 24; ++k) {
+                    double a = Ed[ch][s0 + k], b = Ed[ch][s0 + 48 - k];
+                    if (a > 0.0) pL += a; else nL += -a;
+                    if (b > 0.0) pR += b; else nR += -b;
+                }
+                eo[40 + 2 * ch] = (float)log1p(pL * pR);
+                eo[40 + 2 * ch + 1] = (float)log1p((pL + pR) * (nL + nR));
+            }
+            for (int k = 0; k < 12; ++k) {
+                double oc_tot = Occ[k][s0 + 24], oc_dip = 0.0, pl_tot = Pol[k][s0 + 24];
+                for (int d = 0; d < 24; ++d) {
+                    oc_tot += Occ[k][s0 + d] + Occ[k][s0 + 48 - d];
+                    oc_dip += Occ[k][s0 + d] - Occ[k][s0 + 48 - d];
+                    pl_tot += Pol[k][s0 + d] + Pol[k][s0 + 48 - d];
+                }
+                eo[48 + k] = (float)(oc_tot * (1.0 / 49.0) * 6.0);
+                oo[16 + k] = (float)(oc_dip * (1.0 / 24.0) * 6.0);
+                oo[28 + k] = (float)(pl_tot * (1.0 / 49.0) * 6.0);
+            }
+            double gc_s = GC_bp[s0 + 24], pat_s = PAT_bp[s0 + 24], cpg_s = 0.0, at_s = 0.0;
+            for (int d = 0; d < 24; ++d) { gc_s += GC_bp[s0 + d] + GC_bp[s0 + 48 - d]; pat_s += PAT_bp[s0 + d] + PAT_bp[s0 + 48 - d]; }
+            for (int d = 0; d < 48; ++d) {
+                uint8_t b0 = sf[s0 + d], b1 = sf[s0 + d + 1];
+                if (b0 == 1 && b1 == 2) cpg_s += 1.0;
+                if ((b0 == 0 && b1 == 3) || (b0 == 3 && b1 == 0)) at_s += 1.0;
+            }
+            eo[60] = (float)(gc_s * (1.0 / 49.0)); eo[61] = (float)(pat_s * (1.0 / 49.0));
+            eo[62] = (float)(cpg_s * (1.0 / 48.0)); eo[63] = (float)(at_s * (1.0 / 48.0));
+        }
+    }
+}
+
+extern "C" void pool_26x49_summit_cpp(
+    const float* Ew, const float* win_energy, const float* dot_E, const float* dot_O,
+    const float* w_n2, const float* c_n2, int B, int DE, int K2, float g_r1, float g_r2,
+    float* out_feat, float* out_zpeak
+) {
+    const int k_ac2 = (K2 * 7) / 12, k_rb1 = (K2 * 19) / 24;
+    const float b1 = 9.0f, ib1 = 1.0f / 9.0f, b2 = 2.8f, ib2 = 1.0f / 2.8f;
+    const double l26 = log(26.0);
+    #pragma omp parallel
+    {
+        std::vector<float> act(26 * K2);
+        #pragma omp for schedule(static)
+        for (int b = 0; b < B; ++b) {
+            for (int w = 0; w < 26; ++w) {
+                int idx = b * 26 + w;
+                float x2 = w_n2[idx], xn = sqrtf(x2 + 1e-8f);
+                const float* de = dot_E + (size_t)idx * K2;
+                const float* d_o = dot_O + (size_t)idx * K2;
+                float* aw = act.data() + w * K2;
+                for (int k = 0; k < k_ac2; ++k) {
+                    float cn = sqrtf(c_n2[k] + 1e-8f), inv = 1.f / (xn * cn + 1e-6f);
+                    aw[k] = 0.5f * xn * cn * (arccos2_lut_fast((de[k] + d_o[k]) * inv) + arccos2_lut_fast((de[k] - d_o[k]) * inv));
+                }
+                for (int k = k_ac2; k < K2; ++k) {
+                    float g = (k < k_rb1) ? g_r1 : g_r2;
+                    float df2 = std::max(0.f, x2 + c_n2[k] - 2.f * (de[k] + d_o[k]));
+                    float dr2 = std::max(0.f, x2 + c_n2[k] - 2.f * (de[k] - d_o[k]));
+                    aw[k] = 0.5f * (fexp_v2(-g * df2) + fexp_v2(-g * dr2));
+                }
+            }
+            float* o1 = out_feat + (size_t)b * (4 * K2);
+            float* o2 = o1 + K2; float* o3 = o1 + 2 * K2; float* o4 = o1 + 3 * K2;
+            for (int k = 0; k < K2; ++k) {
+                float mx = -1e30f;
+                for (int w = 0; w < 26; ++w) if (act[w * K2 + k] > mx) mx = act[w * K2 + k];
+                double e1 = 0.0, e2s = 0.0, s_core = 0.0, s_flnk = 0.0;
+                for (int w = 0; w < 13; ++w) {
+                    float vL = act[w * K2 + k], vR = act[(25 - w) * K2 + k];
+                    double pr_sum = (double)vL + (double)vR;
+                    e1 += ((double)fexp_v2(b1 * (vL - mx)) + (double)fexp_v2(b1 * (vR - mx)));
+                    e2s += ((double)fexp_v2(b2 * (vL - mx)) + (double)fexp_v2(b2 * (vR - mx)));
+                    if (w >= 8) s_core += pr_sum; else s_flnk += pr_sum;
+                }
+                o1[k] = mx + ib1 * (float)(log(e1) - l26);
+                o2[k] = mx + ib2 * (float)(log(e2s) - l26);
+                o3[k] = (float)((s_core + s_flnk) * (1.0 / 26.0));
+                o4[k] = (float)(s_core * (1.0 / 10.0) - s_flnk * (1.0 / 16.0));
+            }
+            const float* we = win_energy + (size_t)b * 26;
+            float emx = -1e30f;
+            for (int w = 0; w < 26; ++w) if (we[w] > emx) emx = we[w];
+            double wt[26], wsum = 0.0;
+            for (int w = 0; w < 13; ++w) {
+                wt[w] = (double)fexp_v2(6.0f * (we[w] - emx));
+                wt[25 - w] = (double)fexp_v2(6.0f * (we[25 - w] - emx));
+                wsum += (wt[w] + wt[25 - w]);
+            }
+            double inv_ws = 1.0 / std::max(wsum, 1e-12);
+            float* zp = out_zpeak + (size_t)b * DE;
+            for (int d = 0; d < DE; ++d) {
+                double acc = 0.0;
+                for (int w = 0; w < 13; ++w) {
+                    const float* eL = Ew + (size_t)(b * 26 + w) * DE;
+                    const float* eR = Ew + (size_t)(b * 26 + (25 - w)) * DE;
+                    acc += (wt[w] * (double)eL[d] + wt[25 - w] * (double)eR[d]);
+                }
+                zp[d] = (float)(acc * inv_ws);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// E. ENGINE F: MegaGKM-DeconvField-v2
+// ============================================================================
+static inline void rzones4_m_v2(float r, int& z0, int32_t& w0_fp, int& z1, int32_t& w1_fp) {
+    const float kn[4] = {12.f, 44.f, 80.f, 114.f};
+    if (r <= kn[0]) { z0 = 0; w0_fp = 16384; z1 = 0; w1_fp = 0; return; }
+    if (r >= kn[3]) { z0 = 3; w0_fp = 16384; z1 = 3; w1_fp = 0; return; }
+    for (int k = 0; k < 3; ++k) {
+        if (r >= kn[k] && r <= kn[k+1]) {
+            float t = (r - kn[k]) / (kn[k+1] - kn[k]);
+            w1_fp = (int32_t)lrintf(t * 16384.f);
+            w0_fp = 16384 - w1_fp;
+            z0 = k; z1 = k + 1;
+            return;
+        }
+    }
+    z0 = 3; w0_fp = 16384; z1 = 3; w1_fp = 0;
+}
+
+struct VocabTables_MG {
+    const int32_t *c3, *c4, *c5, *c6, *c7, *c8, *c9, *c10, *c11;
+    const uint32_t *pext6; const int32_t *spn6;
+    const uint32_t *pext7; const int32_t *spn7;
+    const uint32_t *pext8; const int32_t *spn8;
+};
+
+static inline void precompute_zone_tables_mg(int L, int* z0_t, int32_t* w0_t, int* z1_t, int32_t* w1_t, int32_t* w_core_t) {
+    for (int p2 = 0; p2 <= 2 * (L - 1); ++p2) {
+        float r = fabsf(0.5f * p2 - 124.f);
+        rzones4_m_v2(r, z0_t[p2], w0_t[p2], z1_t[p2], w1_t[p2]);
+        float wc = std::max(0.f, std::min(1.f, (66.f - r) / 38.f));
+        w_core_t[p2] = (int32_t)lrintf(wc * 16384.f);
+    }
+}
+
+static inline void emit_seq_raw_features_mg(
+    const uint8_t* sf, const uint8_t* sr, int L, const VocabTables_MG& vt,
+    const int* z0_t, const int32_t* w0_t, const int* z1_t, const int32_t* w1_t, const int32_t* w_core_t,
+    LocalHash32K_MK& ht
+) {
+    const uint32_t O_3 = 0u, O_4 = 128u, O_5 = 672u, O_6 = 2720u, O_7 = 11040u, O_8 = 43808u;
+    const uint32_t O_9 = 109600u, O_10 = 371744u, O_11 = 896544u, O_G6 = 2993696u, O_G7 = 3010336u, O_G8 = 3043104u;
+    for (int st = 0; st < 2; ++st) {
+        const uint8_t* s = st ? sr : sf;
+        uint32_t c = 0; int vr = 0;
+        for (int p = 0; p < L; ++p) {
+            uint8_t b = s[p];
+            if (b > 3) { vr = 0; c = 0; continue; }
+            c = (c << 2) | b; vr++;
+            auto add_z4 = [&](uint32_t base_id, int spn) {
+                int p2 = 2 * p - (spn - 1);
+                ht.add(base_id + (uint32_t)z0_t[p2], w0_t[p2]);
+                if (w1_t[p2] > 0) ht.add(base_id + (uint32_t)z1_t[p2], w1_t[p2]);
+            };
+            auto add_z2 = [&](uint32_t base_id, int spn) {
+                int p2 = 2 * p - (spn - 1);
+                ht.add(base_id, 16384);
+                if (w_core_t[p2] > 0) ht.add(base_id + 1u, w_core_t[p2]);
+            };
+            if (vr >= 3)  add_z4(O_3 + (uint32_t)vt.c3[c & 0x3Fu] * 4u, 3);
+            if (vr >= 4)  add_z4(O_4 + (uint32_t)vt.c4[c & 0xFFu] * 4u, 4);
+            if (vr >= 5)  add_z4(O_5 + (uint32_t)vt.c5[c & 0x3FFu] * 4u, 5);
+            if (vr >= 6)  add_z4(O_6 + (uint32_t)vt.c6[c & 0xFFFu] * 4u, 6);
+            if (vr >= 7)  add_z4(O_7 + (uint32_t)vt.c7[c & 0x3FFFu] * 4u, 7);
+            if (vr >= 8)  add_z2(O_8 + (uint32_t)vt.c8[c & 0xFFFFu] * 2u, 8);
+            if (vr >= 9)  add_z2(O_9 + (uint32_t)vt.c9[c & 0x3FFFFu] * 2u, 9);
+            if (vr >= 10) { int id10 = vt.c10[c & 0xFFFFFu]; if (id10 >= 0) ht.add(O_10 + (uint32_t)id10, 16384); }
+            if (vr >= 11) { int id11 = vt.c11[c & 0x3FFFFFu]; if (id11 >= 0) ht.add(O_11 + (uint32_t)id11, 16384); }
+            for (int m = 0; m < 4; ++m) { int spn = vt.spn6[m]; if (vr >= spn) add_z2(O_G6 + ((uint32_t)m * 2080u + (uint32_t)vt.c6[_pext_u32(c, vt.pext6[m])]) * 2u, spn); }
+            for (int m = 0; m < 4; ++m) { int spn = vt.spn7[m]; if (vr >= spn) ht.add(O_G7 + ((uint32_t)m * 8192u + (uint32_t)vt.c7[_pext_u32(c, vt.pext7[m])]), 16384); }
+            for (int m = 0; m < 6; ++m) { int spn = vt.spn8[m]; if (vr >= spn) { int id8 = vt.c8[_pext_u32(c, vt.pext8[m])]; if (id8 >= 0) ht.add(O_G8 + ((uint32_t)m * 32896u + (uint32_t)id8), 16384); } }
+        }
+    }
+}
+
+extern "C" void mg_eval_lin16_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c3, const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10, const int32_t* c11,
+    const uint32_t* pext6, const int32_t* spn6, const uint32_t* pext7, const int32_t* spn7, const uint32_t* pext8, const int32_t* spn8,
+    const int32_t* remap, const float* feat_scale, const float* W16, const float* b16, float* out_H16
+) {
+    VocabTables_MG vt{c3, c4, c5, c6, c7, c8, c9, c10, c11, pext6, spn6, pext7, spn7, pext8, spn8};
+    int z0_t[512], z1_t[512];
+    int32_t w0_t[512], w1_t[512], w_core_t[512];
+    precompute_zone_tables_mg(L, z0_t, w0_t, z1_t, w1_t, w_core_t);
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel
+    {
+        LocalHash32K_MK* ht = new LocalHash32K_MK();
+        ht->init();
+        std::vector<HashEntryColVal> row_e;
+        row_e.reserve(8192);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht->clear_fast();
+            row_e.clear();
+            emit_seq_raw_features_mg(seq + (size_t)i * L, rc + (size_t)i * L, L, vt, z0_t, w0_t, z1_t, w1_t, w_core_t, *ht);
+            for (int u = 0; u < ht->n_used; ++u) {
+                int sl = ht->used[u];
+                int32_t col = remap[ht->keys[sl]];
+                if (col >= 0) row_e.push_back({col, log1pf((float)ht->vals[sl] * inv16k) * feat_scale[col]});
+            }
+            dot_quant16_sorted(row_e, 16.0, W16, b16, out_H16 + (size_t)i * 16);
+        }
+        delete ht;
+    }
+}
+
+extern "C" void mg_build_csr_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c3, const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10, const int32_t* c11,
+    const uint32_t* pext6, const int32_t* spn6, const uint32_t* pext7, const int32_t* spn7, const uint32_t* pext8, const int32_t* spn8,
+    int mode, int32_t* out_arr, const int32_t* remap, const float* feat_scale,
+    const int64_t* indptr, int32_t* indices, uint16_t* data_u16, int V_raw
+) {
+    VocabTables_MG vt{c3, c4, c5, c6, c7, c8, c9, c10, c11, pext6, spn6, pext7, spn7, pext8, spn8};
+    int z0_t[512], z1_t[512];
+    int32_t w0_t[512], w1_t[512], w_core_t[512];
+    precompute_zone_tables_mg(L, z0_t, w0_t, z1_t, w1_t, w_core_t);
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel
+    {
+        LocalHash32K_MK* ht = new LocalHash32K_MK();
+        ht->init();
+        std::vector<int32_t> l_df;
+        if (mode == 0) l_df.assign(V_raw, 0);
+        std::vector<HashEntryColVal> row_e;
+        if (mode == 2) row_e.reserve(8192);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht->clear_fast();
+            emit_seq_raw_features_mg(seq + (size_t)i * L, rc + (size_t)i * L, L, vt, z0_t, w0_t, z1_t, w1_t, w_core_t, *ht);
+            if (mode == 0) {
+                for (int u = 0; u < ht->n_used; ++u) l_df[ht->keys[ht->used[u]]] += 1;
+            } else if (mode == 1) {
+                int cnt = 0;
+                for (int u = 0; u < ht->n_used; ++u) if (remap[ht->keys[ht->used[u]]] >= 0) cnt++;
+                out_arr[i] = cnt;
+            } else {
+                row_e.clear();
+                double nm2 = 16.0;
+                for (int u = 0; u < ht->n_used; ++u) {
+                    int sl = ht->used[u];
+                    int32_t col = remap[ht->keys[sl]];
+                    if (col >= 0) {
+                        float v = log1pf((float)ht->vals[sl] * inv16k) * feat_scale[col];
+                        row_e.push_back({col, v});
+                        nm2 += (double)v * (double)v;
+                    }
+                }
+                std::sort(row_e.begin(), row_e.end(), [](const HashEntryColVal& a, const HashEntryColVal& b) { return a.col < b.col; });
+                float inv_n = (float)(1.0 / sqrt(nm2));
+                int64_t off = indptr[i];
+                for (size_t k = 0; k < row_e.size(); ++k) {
+                    indices[off + k] = row_e[k].col;
+                    int q = (int)lrintf(row_e[k].val * inv_n * 65535.f);
+                    data_u16[off + k] = (uint16_t)std::max(0, std::min(65535, q));
+                }
+            }
+        }
+        if (mode == 0) {
+            #pragma omp critical
+            { for (int c = 0; c < V_raw; ++c) out_arr[c] += l_df[c]; }
+        }
+        delete ht;
+    }
+}
+
+extern "C" void extract_deconv_field_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const int32_t* c3, const int32_t* c4, const int32_t* c5, const int32_t* c6, const int32_t* c7,
+    const int32_t* c8, const int32_t* c9, const int32_t* c10, const int32_t* c11,
+    const uint32_t* pext6, const int32_t* spn6, const uint32_t* pext7, const int32_t* spn7, const uint32_t* pext8, const int32_t* spn8,
+    const int32_t* remap, const float* feat_scale, const float* W8,
+    float* out_field, float* out_S15
+) {
+    const uint32_t O_3 = 0u, O_4 = 128u, O_5 = 672u, O_6 = 2720u, O_7 = 11040u, O_8 = 43808u;
+    const uint32_t O_9 = 109600u, O_10 = 371744u, O_11 = 896544u, O_G6 = 2993696u, O_G7 = 3010336u, O_G8 = 3043104u;
+    int z0_t[512], z1_t[512];
+    int32_t w0_t[512], w1_t[512], w_core_t[512];
+    precompute_zone_tables_mg(L, z0_t, w0_t, z1_t, w1_t, w_core_t);
+    const double inv16k = 1.0 / 16384.0;
+    double hc[48], hs[48];
+    for (int d = 0; d < 48; ++d) {
+        double e = exp(-(double)d / 26.0);
+        hc[d] = e * cos(6.283185307179586 * d / 10.5);
+        hs[d] = e * sin(6.283185307179586 * d / 10.5);
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < N; ++i) {
+        const uint8_t* sf = seq + (size_t)i * L;
+        const uint8_t* sr = rc  + (size_t)i * L;
+        double Ed[8][256];
+        memset(Ed, 0, sizeof(Ed));
+        for (int st = 0; st < 2; ++st) {
+            const uint8_t* s = st ? sr : sf;
+            uint32_t c = 0; int vr = 0;
+            for (int p = 0; p < L; ++p) {
+                uint8_t b = s[p];
+                if (b > 3) { vr = 0; c = 0; continue; }
+                c = (c << 2) | b; vr++;
+                auto add_bp = [&](uint32_t raw_id, int32_t w_fp, int spn) {
+                    if (w_fp <= 0) return;
+                    int32_t col = remap[raw_id];
+                    if (col < 0) return;
+                    double sc = 0.5 * ((double)w_fp * inv16k) * (double)feat_scale[col];
+                    int p2 = 2 * p - (spn - 1);
+                    int c1 = p2 >> 1, c2 = (p2 + 1) >> 1;
+                    int q1 = st ? (L - 1 - c1) : c1, q2 = st ? (L - 1 - c2) : c2;
+                    const float* wv = W8 + (size_t)col * 8;
+                    for (int ch = 0; ch < 8; ++ch) {
+                        double v = sc * (double)wv[ch];
+                        Ed[ch][q1] += v; Ed[ch][q2] += v;
+                    }
+                };
+                auto emit_z4 = [&](uint32_t base_id, int spn) {
+                    int p2 = 2 * p - (spn - 1);
+                    add_bp(base_id + (uint32_t)z0_t[p2], w0_t[p2], spn);
+                    if (w1_t[p2] > 0) add_bp(base_id + (uint32_t)z1_t[p2], w1_t[p2], spn);
+                };
+                auto emit_z2 = [&](uint32_t base_id, int spn) {
+                    int p2 = 2 * p - (spn - 1);
+                    add_bp(base_id, 16384, spn);
+                    if (w_core_t[p2] > 0) add_bp(base_id + 1u, w_core_t[p2], spn);
+                };
+                if (vr >= 3)  emit_z4(O_3 + (uint32_t)c3[c & 0x3Fu] * 4u, 3);
+                if (vr >= 4)  emit_z4(O_4 + (uint32_t)c4[c & 0xFFu] * 4u, 4);
+                if (vr >= 5)  emit_z4(O_5 + (uint32_t)c5[c & 0x3FFu] * 4u, 5);
+                if (vr >= 6)  emit_z4(O_6 + (uint32_t)c6[c & 0xFFFu] * 4u, 6);
+                if (vr >= 7)  emit_z4(O_7 + (uint32_t)c7[c & 0x3FFFu] * 4u, 7);
+                if (vr >= 8)  emit_z2(O_8 + (uint32_t)c8[c & 0xFFFFu] * 2u, 8);
+                if (vr >= 9)  emit_z2(O_9 + (uint32_t)c9[c & 0x3FFFFu] * 2u, 9);
+                if (vr >= 10) { int id10 = c10[c & 0xFFFFFu]; if (id10 >= 0) add_bp(O_10 + (uint32_t)id10, 16384, 10); }
+                if (vr >= 11) { int id11 = c11[c & 0x3FFFFFu]; if (id11 >= 0) add_bp(O_11 + (uint32_t)id11, 16384, 11); }
+                for (int m = 0; m < 4; ++m) { int sp = spn6[m]; if (vr >= sp) emit_z2(O_G6 + ((uint32_t)m * 2080u + (uint32_t)c6[_pext_u32(c, pext6[m])]) * 2u, sp); }
+                for (int m = 0; m < 4; ++m) { int sp = spn7[m]; if (vr >= sp) add_bp(O_G7 + ((uint32_t)m * 8192u + (uint32_t)c7[_pext_u32(c, pext7[m])]), 16384, sp); }
+                for (int m = 0; m < 6; ++m) { int sp = spn8[m]; if (vr >= sp) { int id8 = c8[_pext_u32(c, pext8[m])]; if (id8 >= 0) add_bp(O_G8 + ((uint32_t)m * 32896u + (uint32_t)id8), 16384, sp); } }
+            }
+        }
+
+        float E[8][256];
+        for (int ch = 0; ch < 8; ++ch) for (int p = 0; p < 256; ++p) E[ch][p] = (float)(Ed[ch][p] * 25.0);
+
+        float* S15 = out_S15 + (size_t)i * (15 * 24);
+        for (int w = 0; w < 15; ++w) {
+            int s0 = 15 * w;
+            float* sw = S15 + w * 24;
+            for (int ch = 0; ch < 8; ++ch) {
+                const float* et = E[ch];
+                double stot = et[s0 + 19], spos = (et[s0 + 19] > 0.f ? et[s0 + 19] : 0.f), sneg = (et[s0 + 19] < 0.f ? -et[s0 + 19] : 0.f);
+                for (int k = 0; k < 19; ++k) {
+                    float a = et[s0 + k], b = et[s0 + 38 - k];
+                    stot += (double)a + b;
+                    spos += (a > 0.f ? a : 0.f) + (b > 0.f ? b : 0.f);
+                    sneg += (a < 0.f ? -a : 0.f) + (b < 0.f ? -b : 0.f);
+                }
+                sw[3 * ch + 0] = (float)stot; sw[3 * ch + 1] = (float)spos; sw[3 * ch + 2] = (float)sneg;
+            }
+        }
+
+        float* f = out_field + (size_t)i * 520;
+        memset(f, 0, sizeof(float) * 520);
+        int idx = 0;
+        const int ws[4] = {13, 25, 49, 89};
+        for (int ch = 0; ch < 8; ++ch) {
+            const float* tr = E[ch];
+            double rg_s[8] = {0}, rg_p[8] = {0}, rg_n[8] = {0};
+            for (int p = 0; p <= L / 2; ++p) {
+                int q = L - 1 - p;
+                int rg = std::min(7, (int)(fabsf((float)p - 124.f) / 15.6f));
+                if (p == q) {
+                    float v = tr[p];
+                    rg_s[rg] += v; if (v > 0.f) rg_p[rg] += v; else rg_n[rg] += -v;
+                } else {
+                    float vp = tr[p], vq = tr[q];
+                    rg_s[rg] += (double)vp + vq;
+                    rg_p[rg] += (vp > 0.f ? vp : 0.f) + (vq > 0.f ? vq : 0.f);
+                    rg_n[rg] += (vp < 0.f ? -vp : 0.f) + (vq < 0.f ? -vq : 0.f);
+                }
+            }
+            for (int r = 0; r < 8; ++r) { f[idx++] = (float)rg_s[r]; f[idx++] = (float)rg_p[r]; f[idx++] = (float)rg_n[r]; }
+            for (int wi = 0; wi < 4; ++wi) {
+                int W = ws[wi], hw = W / 2, nw = L - W + 1;
+                float win[256], mx = -1e9f, mn = 1e9f;
+                for (int q = 0; q < nw; ++q) {
+                    double sw = tr[q + hw];
+                    for (int k = 0; k < hw; ++k) sw += (double)tr[q + k] + tr[q + W - 1 - k];
+                    win[q] = (float)sw;
+                    if (win[q] > mx) mx = win[q];
+                    if (win[q] < mn) mn = win[q];
+                }
+                float best2 = mx, pref = -1e9f;
+                double lse = 0.0, burst = 0.0;
+                for (int q = 0; q < nw; ++q) {
+                    if (q >= W && win[q - W] > pref) pref = win[q - W];
+                    if (q >= W && pref + win[q] > best2) best2 = pref + win[q];
+                    lse += exp(std::max(-14.0, std::min(14.0, 2.2 * (double)(win[q] - mx))));
+                    if (win[q] > 0.f) burst += (double)win[q] * win[q];
+                }
+                f[idx++] = mx; f[idx++] = mn; f[idx++] = std::max(0.f, best2 - mx);
+                f[idx++] = mx + (float)(log(lse + 1e-6) / 2.2); f[idx++] = (float)log1p(burst);
+            }
+        }
+        for (int a = 0; a < 8; ++a) {
+            for (int b = a; b < 8; ++b) {
+                double pp17 = 0.0, pn17 = 0.0, vc = 0.0, vs = 0.0;
+                for (int p = 0; p < L; ++p) {
+                    float ea = std::max(0.f, E[a][p]), eb = std::max(0.f, E[b][p]);
+                    float na = std::max(0.f, -E[a][p]), nb = std::max(0.f, -E[b][p]);
+                    if (ea > 1e-5f || eb > 1e-5f || na > 1e-5f || nb > 1e-5f) {
+                        for (int d = 1; d < 46 && p + d < L; ++d) {
+                            float ea2 = std::max(0.f, E[a][p+d]), eb2 = std::max(0.f, E[b][p+d]);
+                            float na2 = std::max(0.f, -E[a][p+d]), nb2 = std::max(0.f, -E[b][p+d]);
+                            double pr = (a == b) ? ((double)ea * ea2) : 0.5 * ((double)ea * eb2 + (double)eb * ea2);
+                            if (d <= 18) {
+                                pp17 += pr;
+                                pn17 += (a == b) ? ((double)ea * na2 + (double)na * ea2)
+                                                 : 0.5 * ((double)ea * nb2 + (double)na * eb2 + (double)eb * na2 + (double)nb * ea2);
+                            }
+                            if (d >= 5) { vc += pr * hc[d]; vs += pr * hs[d]; }
+                        }
+                    }
+                }
+                if (idx + 4 <= 520) {
+                    f[idx++] = (float)log1p(pp17); f[idx++] = (float)log1p(pn17);
+                    f[idx++] = (float)vc; f[idx++] = (float)vs;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// F. ENGINE B: Biophy-CKN-v2
+// ============================================================================
+static inline float wide_pos_w_v2(float center_bp) {
+    float r = fabsf(center_bp - 124.f);
+    return 0.72f + 0.28f * expf(-0.5f * (r / 68.f) * (r / 68.f));
+}
+
+extern "C" void accum_k6_to_11_wide_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L, const float* Y8,
+    float* c6, float* s6, float* c7, float* s7, float* c8, float* s8,
+    float* c9, float* s9, float* c10, float* s10, float* c11, float* s11
+) {
+    float wp2[512];
+    for (int p2 = 0; p2 <= 2 * (L - 1); ++p2) wp2[p2] = wide_pos_w_v2(0.5f * p2);
+    #pragma omp parallel num_threads(4)
+    {
+        int tid = omp_get_thread_num();
+        for (int i = 0; i < N; ++i) {
+            const float* y = Y8 + (size_t)i * 8;
+            float y0=y[0], y1=y[1], y2=y[2], y3=y[3], y4=y[4], y5=y[5], y6=y[6], y7=y[7];
+            for (int st = 0; st < 2; ++st) {
+                const uint8_t* s = (st ? rc : seq) + (size_t)i * L;
+                uint32_t c = 0; int vr = 0;
+                for (int p = 0; p < L; ++p) {
+                    uint8_t b = s[p];
+                    if (b > 3) { vr = 0; c = 0; continue; }
+                    c = ((c << 2) | b) & 0x3FFFFFu; vr++;
+                    auto add_k = [&](uint32_t k, int spn, float* ck, float* sk) {
+                        if ((int)(k & 3) == tid) {
+                            float w = wp2[2 * p - (spn - 1)];
+                            ck[k] += w;
+                            float* dst = sk + (size_t)k * 8;
+                            dst[0]+=w*y0; dst[1]+=w*y1; dst[2]+=w*y2; dst[3]+=w*y3;
+                            dst[4]+=w*y4; dst[5]+=w*y5; dst[6]+=w*y6; dst[7]+=w*y7;
+                        }
+                    };
+                    if (vr >= 6)  add_k(c & 0xFFFu,   6,  c6,  s6);
+                    if (vr >= 7)  add_k(c & 0x3FFFu,  7,  c7,  s7);
+                    if (vr >= 8)  add_k(c & 0xFFFFu,  8,  c8,  s8);
+                    if (vr >= 9)  add_k(c & 0x3FFFFu, 9,  c9,  s9);
+                    if (vr >= 10) add_k(c & 0xFFFFFu, 10, c10, s10);
+                    if (vr >= 11) add_k(c & 0x3FFFFFu,11, c11, s11);
+                }
+            }
+        }
+    }
+}
+
+extern "C" void build_trinuc_pwms_wide_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const float* rw, int n_roles, const int32_t* roles,
+    const int32_t* h7_head, const int32_t* h7_mid, const float* h7_w,
+    const int32_t* hg_head, const int32_t* hg_mid, const float* hg_w,
+    int M, double* out_fg_tr, double* out_bg_tr
+) {
+    const int W = L - 11;
+    float wp[256];
+    for (int p = 0; p < W; ++p) wp[p] = wide_pos_w_v2(p + 5.5f);
+    #pragma omp parallel
+    {
+        double* l_fg = new double[(size_t)M * 640]();
+        double* l_bg = new double[(size_t)M * 640]();
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            const float* w_seq = rw + (size_t)i * n_roles;
+            for (int st = 0; st < 2; ++st) {
+                const uint8_t* s = (st ? rc : seq) + (size_t)i * L;
+                for (int p = 0; p < W; ++p) {
+                    uint8_t oa = 0;
+                    for (int j = 0; j < 12; ++j) oa |= s[p + j];
+                    if (oa > 3) continue;
+                    int tr_codes[10];
+                    for (int j = 0; j < 10; ++j) tr_codes[j] = (s[p+j] << 4) | (s[p+j+1] << 2) | s[p+j+2];
+                    float pos_w = wp[p];
+                    uint32_t c7 = (s[p+2]<<12)|(s[p+3]<<10)|(s[p+4]<<8)|(s[p+5]<<6)|(s[p+6]<<4)|(s[p+7]<<2)|s[p+8];
+                    for (int idx = h7_head[c7]; idx < h7_head[c7 + 1]; ++idx) {
+                        int m = h7_mid[idx];
+                        double mw = (double)(pos_w * h7_w[idx]), wf = mw * (double)w_seq[roles[m]];
+                        double* b_bg = l_bg + (size_t)m * 640; double* b_fg = l_fg + (size_t)m * 640;
+                        for (int j = 0; j < 10; ++j) { b_bg[j*64 + tr_codes[j]] += mw; if (wf > 0.0) b_fg[j*64 + tr_codes[j]] += wf; }
+                    }
+                    uint32_t gs[3] = {
+                        (uint32_t)((s[p+2]<<10)|(s[p+3]<<8)|(s[p+4]<<6)|(s[p+7]<<4)|(s[p+8]<<2)|s[p+9]),
+                        4096u + (uint32_t)((s[p+1]<<10)|(s[p+2]<<8)|(s[p+3]<<6)|(s[p+7]<<4)|(s[p+8]<<2)|s[p+9]),
+                        8192u + (uint32_t)((s[p+1]<<10)|(s[p+2]<<8)|(s[p+7]<<6)|(s[p+8]<<4)|(s[p+9]<<2)|s[p+10])
+                    };
+                    for (int gi = 0; gi < 3; ++gi) {
+                        uint32_t cg = gs[gi];
+                        for (int idx = hg_head[cg]; idx < hg_head[cg + 1]; ++idx) {
+                            int m = hg_mid[idx];
+                            double mw = (double)(pos_w * hg_w[idx]), wf = mw * (double)w_seq[roles[m]];
+                            double* b_bg = l_bg + (size_t)m * 640; double* b_fg = l_fg + (size_t)m * 640;
+                            for (int j = 0; j < 10; ++j) { b_bg[j*64 + tr_codes[j]] += mw; if (wf > 0.0) b_fg[j*64 + tr_codes[j]] += wf; }
+                        }
+                    }
+                }
+            }
+        }
+        #pragma omp critical
+        { for (size_t k = 0; k < (size_t)M * 640; ++k) { out_fg_tr[k] += l_fg[k]; out_bg_tr[k] += l_bg[k]; } }
+        delete[] l_fg; delete[] l_bg;
+    }
+}
+
+extern "C" void extract_u29_and_kmd_cpp(
+    const uint8_t* seq, const uint8_t* rc, int B, int L,
+    const float* lL, const float* lM256, const float* lR, const int32_t* roles, int M,
+    const float* tab6, const float* tab7, const float* tab8,
+    const float* tab9, const float* tab10, const float* tab11,
+    float* out_U29, float* out_F
+) {
+    const int W_pwm = L - 11;
+    const float gw[4] = {1.f, 0.85f, 0.60f, 0.30f};
+    float hc[48], hs[48];
+    for (int d = 0; d < 48; ++d) {
+        float e = expf(-d / 28.f);
+        hc[d] = e * cosf(6.2831853f * d / 10.5f);
+        hs[d] = e * sinf(6.2831853f * d / 10.5f);
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < B; ++i) {
+        const uint8_t* sf = seq + (size_t)i * L;
+        const uint8_t* sr = rc  + (size_t)i * L;
+        double Ed[12][256];
+        memset(Ed, 0, sizeof(Ed));
+        for (int st = 0; st < 2; ++st) {
+            const uint8_t* s = st ? sr : sf;
+            uint32_t c = 0; int vr = 0;
+            for (int p = 0; p < L; ++p) {
+                uint8_t b = s[p];
+                if (b > 3) { vr = 0; c = 0; continue; }
+                c = ((c << 2) | b) & 0x3FFFFFu; vr++;
+                auto add_e = [&](int spn, const float* wv, float sc, bool hi_ord) {
+                    int p2 = 2 * p - (spn - 1);
+                    int c1 = p2 >> 1, c2 = (p2 + 1) >> 1;
+                    int q1 = st ? (L - 1 - c1) : c1, q2 = st ? (L - 1 - c2) : c2;
+                    double h = 0.5 * (double)sc;
+                    for (int ch = 0; ch < 8; ++ch) {
+                        double v = h * (double)wv[ch];
+                        Ed[ch][q1] += v; Ed[ch][q2] += v;
+                    }
+                    if (!hi_ord) {
+                        Ed[8][q1] += h * (double)wv[0]; Ed[8][q2] += h * (double)wv[0];
+                        Ed[9][q1] += h * (double)wv[1]; Ed[9][q2] += h * (double)wv[1];
+                    } else {
+                        Ed[10][q1] += h * (double)wv[0]; Ed[10][q2] += h * (double)wv[0];
+                        Ed[11][q1] += h * (double)wv[1]; Ed[11][q2] += h * (double)wv[1];
+                    }
+                };
+                if (vr >= 6)  add_e(6,  tab6  + (size_t)(c & 0xFFFu)    * 8, 0.55f, false);
+                if (vr >= 7)  add_e(7,  tab7  + (size_t)(c & 0x3FFFu)   * 8, 0.80f, false);
+                if (vr >= 8)  add_e(8,  tab8  + (size_t)(c & 0xFFFFu)   * 8, 1.00f, false);
+                if (vr >= 9)  add_e(9,  tab9  + (size_t)(c & 0x3FFFFu)  * 8, 1.15f, true);
+                if (vr >= 10) add_e(10, tab10 + (size_t)(c & 0xFFFFFu)  * 8, 1.25f, true);
+                if (vr >= 11) add_e(11, tab11 + (size_t)(c & 0x3FFFFFu) * 8, 1.30f, true);
+            }
+        }
+        float E[12][256];
+        for (int ch = 0; ch < 12; ++ch) for (int p = 0; p < 256; ++p) E[ch][p] = (float)Ed[ch][p];
+
+        float* f_out = out_F + (size_t)i * 720;
+        memset(f_out, 0, sizeof(float) * 720);
+        int f_idx = 0;
+        const int ws[4] = {15, 31, 55, 95};
+        for (int t = 0; t < 12; ++t) {
+            const float* tr = E[t];
+            float rg_s[6] = {0}, rg_p[6] = {0}, rg_n[6] = {0};
+            for (int p = 0; p <= L / 2; ++p) {
+                int q = L - 1 - p;
+                int rg = std::min(5, (int)(fabsf((float)p - 124.f) / 21.f));
+                if (p == q) {
+                    float v = tr[p];
+                    rg_s[rg] += v; if (v > 0.f) rg_p[rg] += v; else rg_n[rg] += -v;
+                } else {
+                    float vp = tr[p], vq = tr[q];
+                    rg_s[rg] += vp + vq;
+                    rg_p[rg] += (vp > 0.f ? vp : 0.f) + (vq > 0.f ? vq : 0.f);
+                    rg_n[rg] += (vp < 0.f ? -vp : 0.f) + (vq < 0.f ? -vq : 0.f);
+                }
+            }
+            for (int r = 0; r < 6; ++r) { f_out[f_idx++] = rg_s[r]; f_out[f_idx++] = rg_p[r]; f_out[f_idx++] = rg_n[r]; }
+            for (int wi = 0; wi < 4; ++wi) {
+                int W = ws[wi], hw = W / 2, nw = L - W + 1;
+                float win[256], mx = -1e9f, mn = 1e9f;
+                for (int q = 0; q < nw; ++q) {
+                    float s_w = tr[q + hw];
+                    for (int k = 0; k < hw; ++k) s_w += (tr[q + k] + tr[q + W - 1 - k]);
+                    win[q] = s_w;
+                    if (s_w > mx) mx = s_w;
+                    if (s_w < mn) mn = s_w;
+                }
+                float best2 = mx, pref = -1e9f, lse1 = 0.f, lse2 = 0.f, burst = 0.f;
+                int hnw = nw / 2;
+                for (int q = 0; q < hnw; ++q) {
+                    int qr = nw - 1 - q;
+                    lse1 += fexp_v2(1.5f * (win[q] - mx)) + fexp_v2(1.5f * (win[qr] - mx));
+                    lse2 += fexp_v2(3.5f * (win[q] - mx)) + fexp_v2(3.5f * (win[qr] - mx));
+                    burst += (win[q] > 0.f ? win[q]*win[q] : 0.f) + (win[qr] > 0.f ? win[qr]*win[qr] : 0.f);
+                }
+                if (nw & 1) {
+                    float vc = win[hnw];
+                    lse1 += fexp_v2(1.5f * (vc - mx)); lse2 += fexp_v2(3.5f * (vc - mx));
+                    if (vc > 0.f) burst += vc * vc;
+                }
+                for (int q = W; q < nw; ++q) {
+                    if (win[q - W] > pref) pref = win[q - W];
+                    if (pref + win[q] > best2) best2 = pref + win[q];
+                }
+                f_out[f_idx++] = mx; f_out[f_idx++] = mn; f_out[f_idx++] = std::max(0.f, best2 - mx);
+                f_out[f_idx++] = mx + (1.f / 1.5f) * logf(lse1 + 1e-6f);
+                f_out[f_idx++] = mx + (1.f / 3.5f) * logf(lse2 + 1e-6f);
+                f_out[f_idx++] = log1pf(burst);
+            }
+        }
+        for (int a = 0; a < 6; ++a) {
+            for (int b = a; b < 6; ++b) {
+                double vc = 0.0, vs = 0.0, pn21 = 0.0;
+                for (int p = 0; p < L; ++p) {
+                    float ea = std::max(0.f, E[a][p]), eb = std::max(0.f, E[b][p]);
+                    float na = std::max(0.f, -E[a][p]), nb = std::max(0.f, -E[b][p]);
+                    if (ea > 1e-5f || eb > 1e-5f || na > 1e-5f || nb > 1e-5f) {
+                        for (int d = 5; d < 46 && p + d < L; ++d) {
+                            float ea2 = std::max(0.f, E[a][p+d]), eb2 = std::max(0.f, E[b][p+d]);
+                            float na2 = std::max(0.f, -E[a][p+d]), nb2 = std::max(0.f, -E[b][p+d]);
+                            double pr = (a == b) ? ((double)ea * ea2) : 0.5 * ((double)ea * eb2 + (double)eb * ea2);
+                            vc += pr * hc[d]; vs += pr * hs[d];
+                            if (d <= 22) {
+                                pn21 += (a == b) ? ((double)ea * na2 + (double)na * ea2)
+                                                 : 0.5 * ((double)ea * nb2 + (double)na * eb2 + (double)eb * na2 + (double)nb * ea2);
+                            }
+                        }
+                    }
+                }
+                if (f_idx + 3 <= 720) {
+                    f_out[f_idx++] = (float)vc; f_out[f_idx++] = (float)vs; f_out[f_idx++] = (float)log1p(pn21);
+                }
+            }
+        }
+
+        int16_t c6[2][250];
+        int32_t lf[240], mf[240], rf[240], lr[240], mr[240], rr[240];
+        for (int st = 0; st < 2; ++st) {
+            for (int p = 0; p <= L - 6; ++p) c6[st][p] = -1;
+            const uint8_t* s = st ? sr : sf;
+            int c = 0, v = 0;
+            for (int p = 0; p < L; ++p) {
+                if (s[p] > 3) { v = 0; c = 0; }
+                else { c = ((c << 2) | s[p]) & 0xFFF; if (++v >= 6) c6[st][p - 5] = c; }
+            }
+        }
+        for (int p = 0; p < W_pwm; ++p) {
+            int q = W_pwm - 1 - p;
+            int a = c6[0][p], b = c6[0][p+6], c = c6[1][q], d = c6[1][q+6];
+            if (a >= 0 && b >= 0 && c >= 0 && d >= 0) {
+                lf[p] = a; rf[p] = b; mf[p] = ((a & 15) << 4) | (b >> 8);
+                lr[p] = c; rr[p] = d; mr[p] = ((c & 15) << 4) | (d >> 8);
+            } else {
+                lf[p] = rf[p] = lr[p] = rr[p] = 4096; mf[p] = mr[p] = 256;
+            }
+        }
+
+        float oa[256][240];
+        float ef[240], er[240], za[240];
+        for (int m = 0; m < M; ++m) {
+            const float* tL = lL + (size_t)m * 4097;
+            const float* tM = lM256 + (size_t)m * 257;
+            const float* tR = lR + (size_t)m * 4097;
+            float* oam = oa[m];
+            bool ah = false;
+            for (int p = 0; p < W_pwm; ++p) {
+                float vf = tL[lf[p]] + tM[mf[p]] + tR[rf[p]];
+                float vr = tL[lr[p]] + tM[mr[p]] + tR[rr[p]];
+                ef[p] = vf; er[p] = vr;
+                float em = (vf >= vr) ? vf : vr;
+                if (em > 1.4f) {
+                    float u = 0.85f * (em - 3.8f);
+                    oam[p] = 0.28f * (0.5f + 0.5f * u / (1.f + fabsf(u)));
+                } else oam[p] = 0.f;
+                if (em > 2.8f) {
+                    float zf = (vf > 2.1f) ? fexp_v2(1.25f * (vf - 5.8f)) : 0.f;
+                    float zr = (vr > 2.1f) ? fexp_v2(1.25f * (vr - 5.8f)) : 0.f;
+                    za[p] = zf + zr; ah = true;
+                } else za[p] = 0.f;
+            }
+            if (ah) {
+                for (int p = 0; p < W_pwm; ++p) {
+                    if (za[p] > 0.f) {
+                        float wz = za[p];
+                        for (int k = 1; k <= 3; ++k) wz += gw[k] * (((p-k>=0)?za[p-k]:0.f) + ((p+k<W_pwm)?za[p+k]:0.f));
+                        oam[p] += za[p] / (1.f + wz);
+                    }
+                }
+            }
+        }
+
+        float* U = out_U29 + (size_t)i * (29 * 320);
+        memset(U, 0, sizeof(float) * 29 * 320);
+        for (int w = 0; w < 29; ++w) {
+            int s0 = 8 * w, e0 = s0 + 25;
+            float* uw = U + w * 320;
+            float r_sum[5] = {0}, r_sq[5] = {0};
+            float dist_dev = 0.f, dist_hk = 0.f, dist_rep = 0.f, mx_dev = 0.f, mx_hk = 0.f;
+            for (int m = 0; m < M; ++m) {
+                const float* oam = oa[m];
+                float sm = 0.f;
+                for (int k = 0; k < 7; ++k) sm += (oam[s0 + k] + oam[s0 + 13 - k]);
+                float lsm = log1pf(sm);
+                uw[m] = lsm;
+                int rl = roles[m];
+                r_sum[rl] += lsm; r_sq[rl] += lsm * lsm;
+                float th = tanhf(1.6f * sm);
+                if (rl == 0 || rl == 2) { dist_dev += th; if (lsm > mx_dev) mx_dev = lsm; }
+                if (rl == 1 || rl == 2) { dist_hk += th; if (lsm > mx_hk) mx_hk = lsm; }
+                if (rl == 3 || rl == 4) { dist_rep += th; }
+            }
+            int e_off = 256;
+            for (int t = 0; t < 8; ++t) {
+                const float* et = E[t];
+                float s_tot = et[s0 + 12], s_pos = (et[s0 + 12] > 0.f ? et[s0 + 12] : 0.f), s_neg = (et[s0 + 12] < 0.f ? -et[s0 + 12] : 0.f);
+                for (int k = 0; k < 12; ++k) {
+                    float a = et[s0 + k], b = et[e0 - 1 - k];
+                    s_tot += a + b;
+                    s_pos += (a > 0.f ? a : 0.f) + (b > 0.f ? b : 0.f);
+                    s_neg += (a < 0.f ? -a : 0.f) + (b < 0.f ? -b : 0.f);
+                }
+                float mx9 = -1e9f, mn9 = 1e9f;
+                for (int q = 0; q < 17; ++q) {
+                    float s9 = et[s0 + q + 4];
+                    for (int k = 0; k < 4; ++k) s9 += et[s0 + q + k] + et[s0 + q + 8 - k];
+                    if (s9 > mx9) mx9 = s9;
+                    if (s9 < mn9) mn9 = s9;
+                }
+                uw[e_off + 5*t + 0] = s_tot; uw[e_off + 5*t + 1] = s_pos; uw[e_off + 5*t + 2] = s_neg;
+                uw[e_off + 5*t + 3] = mx9;   uw[e_off + 5*t + 4] = mn9;
+            }
+            float dev_tot = r_sum[0] + 0.7f * r_sum[2], dev_sq = r_sq[0] + 0.49f * r_sq[2];
+            float hk_tot = r_sum[1] + 0.7f * r_sum[2], hk_sq = r_sq[1] + 0.49f * r_sq[2];
+            float het_dev = std::max(0.f, dev_tot * dev_tot - dev_sq);
+            float het_hk = std::max(0.f, hk_tot * hk_tot - hk_sq);
+            int gc = 0, nb = 0, cpg = 0, tpa = 0, nd2 = 0, at_run = 0, cur_at = 0, gc_run = 0, cur_gc = 0;
+            for (int p = s0; p < e0; ++p) {
+                uint8_t b = sf[p];
+                if (b <= 3) {
+                    nb++;
+                    if (b == 1 || b == 2) { gc++; cur_at = 0; if (++cur_gc > gc_run) gc_run = cur_gc; }
+                    else { cur_gc = 0; if (++cur_at > at_run) at_run = cur_at; }
+                } else { cur_at = cur_gc = 0; }
+                if (p + 1 < e0 && (sf[p] | sf[p+1]) <= 3) {
+                    nd2++;
+                    int d2 = (sf[p] << 2) | sf[p+1];
+                    if (d2 == 6) cpg++;
+                    if (d2 == 12) tpa++;
+                }
+            }
+            int gaf = 0, gt_dec = 0, opa_dec = 0, pas = 0;
+            for (int st = 0; st < 2; ++st) {
+                const uint8_t* s = st ? sr : sf;
+                int ws_i = st ? (L - e0) : s0, we_i = ws_i + 25;
+                for (int p = ws_i; p <= we_i - 5; ++p) {
+                    uint8_t a=s[p], b=s[p+1], c=s[p+2], d=s[p+3], e=s[p+4];
+                    if ((a|b|c|d|e) <= 3 && (a==0||a==2)&&(b==0||b==2)&&(c==0||c==2)&&(d==0||d==2)&&(e==0||e==2)) {
+                        int g = (a==2)+(b==2)+(c==2)+(d==2)+(e==2);
+                        if (g >= 2 && g <= 4) gaf++;
+                    }
+                    if (p <= we_i - 6 && (a|b|c|d|e|s[p+5]) <= 3) {
+                        uint8_t f6 = s[p+5];
+                        if (((a==2&&b==3)||(a==3&&b==2)) && c==a && d==b && e==a && f6==b) gt_dec++;
+                        int tri1 = (a<<4)|(b<<2)|c, tri2 = (d<<4)|(e<<2)|f6;
+                        if (tri1 == tri2 && (tri1 == 18 || tri1 == 9 || tri1 == 36)) opa_dec++;
+                        if (a==0 && (b==0||b==3) && c==3 && d==0 && e==0 && f6==0) pas++;
+                    }
+                }
+            }
+            float f_gc = (float)gc / std::max(nb, 1), f_cpg = (float)cpg / std::max(nd2, 1);
+            uw[296] = f_gc; uw[297] = f_cpg; uw[298] = f_cpg / (f_gc * f_gc + 0.02f);
+            uw[299] = (float)tpa / std::max(nd2, 1); uw[300] = at_run / 10.f; uw[301] = gc_run / 10.f;
+            uw[302] = gaf / (gaf + 4.f); uw[303] = log1pf((float)gt_dec); uw[304] = log1pf((float)opa_dec);
+            uw[305] = log1pf((float)pas); uw[306] = log1pf(r_sum[0]); uw[307] = log1pf(r_sum[1]);
+            uw[308] = log1pf(r_sum[2]); uw[309] = log1pf(r_sum[3]); uw[310] = log1pf(r_sum[4]);
+            uw[311] = log1pf(dist_dev); uw[312] = log1pf(dist_hk); uw[313] = log1pf(dist_rep);
+            uw[314] = mx_dev; uw[315] = mx_hk; uw[316] = log1pf(het_dev); uw[317] = log1pf(het_hk);
+            uw[318] = log1pf((r_sum[0] + r_sum[2]) * r_sum[3] + uw[257] * uw[258]);
+            uw[319] = (E[10][s0+12] + E[10][s0+6] + E[10][s0+18]) - (E[8][s0+12] + E[8][s0+6] + E[8][s0+18]);
+        }
+    }
+}
+
+extern "C" void build_eo_patches5_29to15_cpp(
+    const float* S_in, int B, int D_in, float* out_E, float* out_O, float* out_norm
+) {
+    const float s2 = 0.70710678f;
+    const int DE = 3 * D_in, DO = 2 * D_in;
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < B; ++b) {
+        const float* sb = S_in + (size_t)b * 29 * D_in;
+        for (int m = 0; m < 15; ++m) {
+            int c = 2 * m;
+            int im2 = std::max(0, c - 2), im1 = std::max(0, c - 1);
+            int ip1 = std::min(28, c + 1), ip2 = std::min(28, c + 2);
+            const float *pm2 = sb + im2*D_in, *pm1 = sb + im1*D_in, *p0 = sb + c*D_in, *pp1 = sb + ip1*D_in, *pp2 = sb + ip2*D_in;
+            size_t row = (size_t)b * 15 + m;
+            float* e = out_E + row * DE; float* o = out_O + row * DO;
+            float nm2 = 0.f;
+            for (int d = 0; d < D_in; ++d) {
+                float e0 = p0[d], e1 = (pm1[d] + pp1[d]) * s2, e2 = (pm2[d] + pp2[d]) * s2;
+                float o1 = (pp1[d] - pm1[d]) * s2, o2 = (pp2[d] - pm2[d]) * s2;
+                e[d] = e0; e[D_in + d] = e1; e[2*D_in + d] = e2;
+                o[d] = o1; o[D_in + d] = o2;
+                nm2 += e0*e0 + e1*e1 + e2*e2 + o1*o1 + o2*o2;
+            }
+            out_norm[row] = sqrtf(nm2 + 1e-8f);
+        }
+    }
+}
+
+// ============================================================================
+// G. ENGINE G: PWMPairs-Wide-Stereo-PCG-v2
+// ============================================================================
+static inline void rzones8_pw_v2(float r, float z[8]) {
+    const float kn[8] = {0.f, 16.f, 34.f, 52.f, 70.f, 88.f, 106.f, 122.f};
+    for (int k = 0; k < 8; ++k) z[k] = 0.f;
+    if (r <= 0.f) { z[0] = 1.f; return; }
+    if (r >= 122.f) { z[7] = 1.f; return; }
+    for (int k = 0; k < 7; ++k) {
+        if (r >= kn[k] && r <= kn[k+1]) {
+            float t = (r - kn[k]) / (kn[k+1] - kn[k]);
+            z[k] = 1.f - t; z[k+1] = t; return;
+        }
+    }
+}
+
+struct SparseAcc_PW {
+    std::vector<int32_t> vals;
+    std::vector<uint32_t> used;
+    void init(int V_raw) { vals.assign(V_raw, 0); used.reserve(8192); }
+    inline void add(uint32_t fid, int32_t w_fp) {
+        if (w_fp <= 0) return;
+        if (vals[fid] == 0) used.push_back(fid);
+        int64_t nv = (int64_t)vals[fid] + (int64_t)w_fp;
+        vals[fid] = (nv > 1000000000LL) ? 1000000000 : (int32_t)nv;
+    }
+    inline void clear_fast() { for (uint32_t fid : used) vals[fid] = 0; used.clear(); }
+};
+
+struct PeakEvt_PW { int16_t p; uint16_t m; float v, vp, vm; };
+
+static inline void init_pwm_geom_v2(int W, float pz[240][8], float cent_sign[240], float hcos_pos[48], float hcos_neg[48]) {
+    for (int p = 0; p < W / 2; ++p) {
+        int q = W - 1 - p;
+        float sx = (float)p + 5.5f - 124.f;
+        rzones8_pw_v2(fabsf(sx), pz[p]);
+        for (int z = 0; z < 8; ++z) pz[q][z] = pz[p][z];
+        cent_sign[p] = tanhf(sx / 24.f);
+        cent_sign[q] = -cent_sign[p];
+    }
+    for (int d = 0; d < 48; ++d) {
+        float c = expf(-(float)d / 26.f) * cosf(6.2831853f * (float)d / 10.5f);
+        hcos_pos[d] = (c > 0.f) ? c : 0.f;
+        hcos_neg[d] = (c < 0.f) ? (-c) : 0.f;
+    }
+}
+
+static inline void emit_pwmpairs_seq_v2(
+    const uint8_t* sf, const uint8_t* sr, int L,
+    const float* lL, const float* lM256, const float* lR, const float* mu_pot, int M,
+    const float pz[240][8], const float cent_sign[240], const float hcos_pos[48], const float hcos_neg[48],
+    std::vector<PeakEvt_PW>& evts, SparseAcc_PW& ht, float* out_S15_log1p
+) {
+    const int W = L - 11;
+    uint16_t lf[240], mf[240], rf[240], lr[240], mr[240], rr[240];
+    int16_t c6[2][250];
+    for (int st = 0; st < 2; ++st) {
+        for (int p = 0; p <= L - 6; ++p) c6[st][p] = -1;
+        const uint8_t* s = st ? sr : sf;
+        int c = 0, v = 0;
+        for (int p = 0; p < L; ++p) {
+            if (s[p] > 3) { v = 0; c = 0; }
+            else { c = ((c << 2) | s[p]) & 0xFFF; if (++v >= 6) c6[st][p - 5] = c; }
+        }
+    }
+    for (int p = 0; p < W; ++p) {
+        int q = W - 1 - p;
+        int a = c6[0][p], b = c6[0][p+6], c = c6[1][q], d = c6[1][q+6];
+        if (a >= 0 && b >= 0 && c >= 0 && d >= 0) {
+            lf[p] = (uint16_t)a; rf[p] = (uint16_t)b; mf[p] = (uint16_t)(((a & 15) << 4) | (b >> 8));
+            lr[p] = (uint16_t)c; rr[p] = (uint16_t)d; mr[p] = (uint16_t)(((c & 15) << 4) | (d >> 8));
+        } else {
+            lf[p] = rf[p] = lr[p] = rr[p] = 4096; mf[p] = mr[p] = 256;
+        }
+    }
+
+    const float gw[4] = {1.f, 0.85f, 0.60f, 0.30f};
+    evts.clear();
+    double s15_d[15 * 20];
+    if (out_S15_log1p) memset(s15_d, 0, sizeof(s15_d));
+
+    for (int m = 0; m < M; ++m) {
+        const float* tL = lL + (size_t)m * 4097;
+        const float* tM = lM256 + (size_t)m * 257;
+        const float* tR = lR + (size_t)m * 4097;
+        const float pot = mu_pot[m], thr_hi = pot - 2.6f, thr_lo = pot - 4.2f;
+
+        float ef[240], er[240], em[240], zf_a[240], zr_a[240], za[240], oa[240], pa[240];
+        float bin17[17];
+        for (int b = 0; b < 17; ++b) bin17[b] = -25.f;
+        int64_t olo_fp = 0; int n_hi = 0;
+        for (int p = 0; p < W; ++p) {
+            float efp = tL[lf[p]] + tM[mf[p]] + tR[rf[p]];
+            float erp = tL[lr[p]] + tM[mr[p]] + tR[rr[p]];
+            ef[p] = efp; er[p] = erp;
+            float emp = (efp >= erp) ? efp : erp;
+            em[p] = emp;
+            int b17 = p / 14;
+            if (emp > bin17[b17]) bin17[b17] = emp;
+            if (emp > thr_lo) {
+                float u = 0.85f * (emp - (pot - 1.8f));
+                float om = 0.5f + 0.5f * u / (1.f + fabsf(u));
+                olo_fp += (int64_t)(om * 16384.f + 0.5f);
+            }
+            if (emp > thr_hi) n_hi++;
+        }
+        std::sort(bin17, bin17 + 17);
+        float mxe = bin17[16] - (pot - 5.5f), e2 = bin17[15] - (pot - 5.5f), e3 = bin17[14] - (pot - 5.5f);
+        double lse = 0.0;
+        if (bin17[16] > -15.f) {
+            float mx_raw = bin17[16];
+            for (int p = 0; p < W / 2; ++p) {
+                int q = W - 1 - p;
+                lse += (double)fexp_v2(1.2f * (em[p] - mx_raw)) + (double)fexp_v2(1.2f * (em[q] - mx_raw));
+            }
+        }
+        float lse_e = (bin17[16] > -15.f) ? (mxe + (float)(log(lse + 1e-6) / 1.2)) : -15.f;
+
+        uint32_t base_m = (uint32_t)m * 24u;
+        if (olo_fp > 0) ht.add(base_m + 9u, (int32_t)std::min<int64_t>(olo_fp, 1000000000LL));
+        if (mxe > 1.5f) ht.add(base_m + 10u, (int32_t)((mxe - 1.5f) * 4096.f + 0.5f));
+        if (e2  > 1.5f) ht.add(base_m + 11u, (int32_t)((e2  - 1.5f) * 4096.f + 0.5f));
+        if (e3  > 1.5f) ht.add(base_m + 12u, (int32_t)((e3  - 1.5f) * 4096.f + 0.5f));
+        if (lse_e > 2.2f) ht.add(base_m + 16u, (int32_t)((lse_e - 2.2f) * 4096.f + 0.5f));
+
+        if (n_hi > 0) {
+            int32_t oa_fp[240]; int64_t pref_oa[241]; pref_oa[0] = 0;
+            for (int p = 0; p < W; ++p) {
+                float zf = (ef[p] > thr_hi) ? fexp_v2(1.25f * (ef[p] - pot)) : 0.f;
+                float zr = (er[p] > thr_hi) ? fexp_v2(1.25f * (er[p] - pot)) : 0.f;
+                zf_a[p] = zf; zr_a[p] = zr; za[p] = zf + zr;
+                pa[p] = (za[p] > 0.f) ? ((zf - zr) / (za[p] + 1e-6f)) : 0.f;
+            }
+            for (int p = 0; p < W; ++p) {
+                if (za[p] > 0.f) {
+                    double wz = (double)za[p];
+                    for (int k = 1; k <= 3; ++k) wz += (double)gw[k] * (((p - k >= 0) ? (double)za[p - k] : 0.0) + ((p + k < W) ? (double)za[p + k] : 0.0));
+                    oa[p] = (float)((double)za[p] / (1.0 + wz));
+                    oa_fp[p] = (int32_t)(oa[p] * 16384.f + 0.5f);
+                } else { oa[p] = 0.f; oa_fp[p] = 0; }
+                pref_oa[p + 1] = pref_oa[p] + oa_fp[p];
+            }
+
+            int64_t zo_fp[8] = {0}, tot_fp = pref_oa[W], flk_fp = 0, cpol_fp = 0;
+            for (int p = 0; p < W / 2; ++p) {
+                int q = W - 1 - p;
+                int32_t ip = oa_fp[p], iq = oa_fp[q];
+                if (ip > 0 || iq > 0) {
+                    float op = oa[p], oq = oa[q];
+                    if (fabsf((float)p + 5.5f - 124.f) >= 48.f) flk_fp += (int64_t)ip + (int64_t)iq;
+                    cpol_fp += (int64_t)lrintf(op * pa[p] * cent_sign[p] * 16384.f) + (int64_t)lrintf(oq * pa[q] * cent_sign[q] * 16384.f);
+                    for (int z = 0; z < 8; ++z) zo_fp[z] += (int64_t)(pz[p][z] * op * 16384.f + 0.5f) + (int64_t)(pz[q][z] * oq * 16384.f + 0.5f);
+                }
+            }
+
+            int64_t m28_fp = 0, m64_fp = 0, w28_fp[240];
+            const int nw28 = W - 28 + 1;
+            for (int s0 = 0; s0 < nw28; ++s0) {
+                int64_t sw_i = pref_oa[s0 + 28] - pref_oa[s0];
+                w28_fp[s0] = sw_i;
+                if (sw_i > m28_fp) m28_fp = sw_i;
+            }
+            int64_t best2_28_fp = m28_fp, pref_mx = 0;
+            for (int s0 = 28; s0 < nw28; ++s0) {
+                if (w28_fp[s0 - 28] > pref_mx) pref_mx = w28_fp[s0 - 28];
+                if (pref_mx + w28_fp[s0] > best2_28_fp) best2_28_fp = pref_mx + w28_fp[s0];
+            }
+            const int nw64 = W - 64 + 1;
+            for (int s0 = 0; s0 < nw64; ++s0) {
+                int64_t sw_i = pref_oa[s0 + 64] - pref_oa[s0];
+                if (sw_i > m64_fp) m64_fp = sw_i;
+            }
+            if (out_S15_log1p) {
+                int bucket = m % 20;
+                for (int w = 0; w < 15; ++w) s15_d[w * 20 + bucket] += (double)w28_fp[15 * w] * (1.0 / 16384.0);
+            }
+            for (int z = 0; z < 8; ++z) if (zo_fp[z] > 0) ht.add(base_m + (uint32_t)z, (int32_t)zo_fp[z]);
+            if (tot_fp > 0) ht.add(base_m + 8u, (int32_t)tot_fp);
+            if (m28_fp > 0) ht.add(base_m + 13u, (int32_t)m28_fp);
+            if (m64_fp > 0) ht.add(base_m + 14u, (int32_t)m64_fp);
+            if (best2_28_fp > m28_fp) ht.add(base_m + 15u, (int32_t)(best2_28_fp - m28_fp));
+            if (tot_fp > 12288) ht.add(base_m + 17u, (int32_t)(tot_fp - 12288));
+            if (cpol_fp > 0) ht.add(base_m + 21u, (int32_t)cpol_fp);
+            else if (cpol_fp < 0) ht.add(base_m + 22u, (int32_t)(-cpol_fp));
+            if (flk_fp > 0) ht.add(base_m + 23u, (int32_t)flk_fp);
+
+            int lp[240], nl = 0; float lv[240], lpl[240];
+            for (int p = 0; p < W; ++p) {
+                float v = oa[p];
+                if (v > 0.24f && v >= ((p > 0) ? oa[p - 1] : 0.f) && v >= ((p + 1 < W) ? oa[p + 1] : 0.f)) {
+                    lp[nl] = p; lv[nl] = v; lpl[nl] = pa[p]; nl++;
+                    float inv_z = 1.f / (za[p] + 1e-6f);
+                    evts.push_back({(int16_t)p, (uint16_t)m, v, v * (zf_a[p] * inv_z), v * (zr_a[p] * inv_z)});
+                }
+            }
+            int64_t ctd_fp = 0, tor_fp = 0;
+            for (int a = 0; a < nl; ++a) {
+                for (int b = a + 1; b < nl; ++b) {
+                    int d = lp[b] - lp[a];
+                    if (d >= 4 && d <= 10) ctd_fp += (int64_t)(lv[a] * lv[b] * 16384.f + 0.5f);
+                    if (d >= 5 && d <= 38) tor_fp += (int64_t)lrintf(lv[a] * lv[b] * lpl[a] * lpl[b] * 16384.f);
+                }
+            }
+            if (ctd_fp > 0) ht.add(base_m + 18u, (int32_t)ctd_fp);
+            if (tor_fp > 0) ht.add(base_m + 19u, (int32_t)tor_fp);
+            else if (tor_fp < 0) ht.add(base_m + 20u, (int32_t)(-tor_fp));
+        }
+    }
+
+    if (out_S15_log1p) {
+        for (int k = 0; k < 15 * 20; ++k) out_S15_log1p[k] = log1pf(std::max(0.f, (float)s15_d[k]));
+    }
+
+    std::sort(evts.begin(), evts.end(), [](const PeakEvt_PW& a, const PeakEvt_PW& b) {
+        return (a.p != b.p) ? (a.p < b.p) : (a.m < b.m);
+    });
+    const int n_evts = (int)evts.size();
+    const uint32_t O_PAIR = (uint32_t)M * 24u;
+    for (int i = 0; i < n_evts; ++i) {
+        const PeakEvt_PW& e1 = evts[i];
+        for (int j = i + 1; j < n_evts; ++j) {
+            const PeakEvt_PW& e2 = evts[j];
+            int d = (int)e2.p - (int)e1.p;
+            if (d > 74) break;
+            if (d < 1) continue;
+            int m1 = e1.m, m2 = e2.m;
+            if (m1 > m2) std::swap(m1, m2);
+            uint32_t pid = (uint32_t)(m1 * M - (m1 * (m1 - 1)) / 2 + (m2 - m1));
+            uint32_t base_p = O_PAIR + pid * 8u;
+            float pr = e1.v * e2.v;
+            if (d <= 12) {
+                ht.add(base_p + 0u, (int32_t)((e1.vp * e2.vm) * 16384.f + 0.5f));
+                ht.add(base_p + 1u, (int32_t)((e1.vm * e2.vp) * 16384.f + 0.5f));
+                ht.add(base_p + 2u, (int32_t)((e1.vp * e2.vp) * 16384.f + 0.5f) + (int32_t)((e1.vm * e2.vm) * 16384.f + 0.5f));
+            } else if (d <= 34) {
+                int32_t qv = (int32_t)(pr * 16384.f + 0.5f);
+                ht.add(base_p + 3u, qv);
+                if (abs(((int)e1.p + (int)e2.p) - (W - 1)) <= 124) ht.add(base_p + 4u, qv);
+            } else {
+                ht.add(base_p + 5u, (int32_t)(pr * 16384.f + 0.5f));
+            }
+            if (d >= 6 && d <= 44) {
+                if (hcos_pos[d] > 0.f) ht.add(base_p + 6u, (int32_t)(pr * hcos_pos[d] * 16384.f + 0.5f));
+                if (hcos_neg[d] > 0.f) ht.add(base_p + 7u, (int32_t)(pr * hcos_neg[d] * 16384.f + 0.5f));
+            }
+        }
+    }
+}
+
+extern "C" void pw_eval_lin16_and_s15_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const float* lL, const float* lM256, const float* lR, const float* mu_pot, int M,
+    const int32_t* remap, const float* feat_scale, int V_raw,
+    const float* W16, const float* b16, float* out_H16, float* out_S15
+) {
+    float pz[240][8], cent_sign[240], hcos_pos[48], hcos_neg[48];
+    init_pwm_geom_v2(L - 11, pz, cent_sign, hcos_pos, hcos_neg);
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel
+    {
+        SparseAcc_PW ht;
+        ht.init(V_raw);
+        std::vector<PeakEvt_PW> evts;
+        evts.reserve(256);
+        std::vector<HashEntryColVal> row_e;
+        row_e.reserve(4096);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht.clear_fast();
+            row_e.clear();
+            emit_pwmpairs_seq_v2(
+                seq + (size_t)i * L, rc + (size_t)i * L, L,
+                lL, lM256, lR, mu_pot, M, pz, cent_sign, hcos_pos, hcos_neg,
+                evts, ht, out_S15 + (size_t)i * 300
+            );
+            for (uint32_t fid : ht.used) {
+                int32_t col = remap[fid];
+                if (col >= 0) row_e.push_back({col, log1pf((float)ht.vals[fid] * inv16k) * feat_scale[col]});
+            }
+            dot_quant16_sorted(row_e, 12.0, W16, b16, out_H16 + (size_t)i * 16);
+        }
+    }
+}
+
+extern "C" void mine_uniform_trinuc_pwms_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const float* role_w, int n_roles, const int32_t* seed_c7, const int32_t* seed_role, int K_seeds,
+    double* out_fg, double* out_bg_global
+) {
+    const int W = L - 11;
+    std::vector<int32_t> head(16385, 0);
+    for (int k = 0; k < K_seeds; ++k) head[seed_c7[k] + 1]++;
+    for (int c = 0; c < 16384; ++c) head[c + 1] += head[c];
+    std::vector<int32_t> s_id(K_seeds), cur = head;
+    for (int k = 0; k < K_seeds; ++k) s_id[cur[seed_c7[k]]++] = k;
+    #pragma omp parallel num_threads(4)
+    {
+        std::vector<double> l_fg((size_t)K_seeds * 640, 0.0);
+        double l_bg[64] = {0.0};
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            const float* rw = role_w + (size_t)i * n_roles;
+            for (int st = 0; st < 2; ++st) {
+                const uint8_t* s = (st ? rc : seq) + (size_t)i * L;
+                for (int p = 0; p <= L - 3; ++p) if (s[p] <= 3 && s[p+1] <= 3 && s[p+2] <= 3) l_bg[(s[p]<<4)|(s[p+1]<<2)|s[p+2]] += 1.0;
+                for (int p = 0; p < W; ++p) {
+                    uint8_t oa = 0;
+                    for (int j = 0; j < 12; ++j) oa |= s[p + j];
+                    if (oa > 3) continue;
+                    uint32_t c7 = (s[p+2]<<12)|(s[p+3]<<10)|(s[p+4]<<8)|(s[p+5]<<6)|(s[p+6]<<4)|(s[p+7]<<2)|s[p+8];
+                    int a = head[c7], b = head[c7 + 1];
+                    if (a == b) continue;
+                    int tr_c[10];
+                    for (int j = 0; j < 10; ++j) tr_c[j] = (s[p+j]<<4)|(s[p+j+1]<<2)|s[p+j+2];
+                    for (int idx = a; idx < b; ++idx) {
+                        int m = s_id[idx];
+                        double wf = (double)rw[seed_role[m]];
+                        if (wf <= 0.0) continue;
+                        double* b_fg = l_fg.data() + (size_t)m * 640;
+                        for (int j = 0; j < 10; ++j) b_fg[j * 64 + tr_c[j]] += wf;
+                    }
+                }
+            }
+        }
+        #pragma omp critical
+        {
+            for (size_t k = 0; k < (size_t)K_seeds * 640; ++k) out_fg[k] += l_fg[k];
+            for (int t = 0; t < 64; ++t) out_bg_global[t] += l_bg[t];
+        }
+    }
+}
+
+extern "C" void pw_build_csr_cpp(
+    const uint8_t* seq, const uint8_t* rc, int N, int L,
+    const float* lL, const float* lM256, const float* lR, const float* mu_pot, int M,
+    int mode, int32_t* out_arr, float* out_S15_log1p, const int32_t* remap, const float* feat_scale,
+    const int64_t* indptr, int32_t* indices, uint16_t* data_u16, int V_raw
+) {
+    float pz[240][8], cent_sign[240], hcos_pos[48], hcos_neg[48];
+    init_pwm_geom_v2(L - 11, pz, cent_sign, hcos_pos, hcos_neg);
+    const float inv16k = 1.f / 16384.f;
+    #pragma omp parallel num_threads(4)
+    {
+        SparseAcc_PW ht;
+        ht.init(V_raw);
+        std::vector<PeakEvt_PW> evts;
+        evts.reserve(256);
+        std::vector<int32_t> l_df;
+        if (mode == 0) l_df.assign(V_raw, 0);
+        std::vector<HashEntryColVal> row_e;
+        if (mode == 2) row_e.reserve(4096);
+        #pragma omp for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            ht.clear_fast();
+            float* s15 = (mode == 1 && out_S15_log1p) ? (out_S15_log1p + (size_t)i * 300) : nullptr;
+            emit_pwmpairs_seq_v2(seq + (size_t)i * L, rc + (size_t)i * L, L, lL, lM256, lR, mu_pot, M, pz, cent_sign, hcos_pos, hcos_neg, evts, ht, s15);
+            if (mode == 0) {
+                for (uint32_t fid : ht.used) l_df[fid]++;
+            } else if (mode == 1) {
+                int cnt = 0;
+                for (uint32_t fid : ht.used) if (remap[fid] >= 0) cnt++;
+                out_arr[i] = cnt;
+            } else {
+                row_e.clear();
+                double nm2 = 12.0;
+                for (uint32_t fid : ht.used) {
+                    int32_t col = remap[fid];
+                    if (col >= 0) {
+                        float v = log1pf((float)ht.vals[fid] * inv16k) * feat_scale[col];
+                        row_e.push_back({col, v});
+                        nm2 += (double)v * (double)v;
+                    }
+                }
+                std::sort(row_e.begin(), row_e.end(), [](const HashEntryColVal& a, const HashEntryColVal& b) { return a.col < b.col; });
+                float inv_n = (float)(1.0 / sqrt(nm2));
+                int64_t off = indptr[i];
+                for (size_t k = 0; k < row_e.size(); ++k) {
+                    indices[off + k] = row_e[k].col;
+                    int q = (int)lrintf(row_e[k].val * inv_n * 65535.f);
+                    data_u16[off + k] = (uint16_t)std::max(0, std::min(65535, q));
+                }
+            }
+        }
+        if (mode == 0) {
+            #pragma omp critical
+            { for (int k = 0; k < V_raw; ++k) out_arr[k] += l_df[k]; }
+        }
+    }
+}
+
+// ============================================================================
+// H. STAGE-4/5 RKHS & DUAL-RESOLUTION SPACED-SEED HOMOLOGY
+// ============================================================================
+extern "C" void eval_hybrid_arccos_rbf_lap_cpp(
+    const float* zb, int D_z,
+    const float* dot_main, const float* zn2, const float* cn2, int K_main,
+    const float* p_lap, int K_lap, int B,
+    int k_ac2, int k_ac1, int k_rb1, int k_rb2,
+    float g_rb1, float g_rb2, float g_cau, float g_lap1, float g_lap2,
+    float* out_K
+) {
+    const int K_tot = K_main + K_lap, K_lhalf = K_lap / 2;
+    #pragma omp parallel for schedule(static)
+    for (int b0 = 0; b0 < B; b0 += 16) {
+        const int bt = std::min(16, B - b0);
+        for (int bi = 0; bi < bt; ++bi) {
+            int b = b0 + bi;
+            float x2 = zn2[b], xn = sqrtf(x2 + 1e-8f);
+            const float* dm = dot_main + (size_t)b * K_main;
+            float* ok = out_K + (size_t)b * K_tot;
+            for (int k = 0; k < k_ac2; ++k) {
+                float cn = sqrtf(cn2[k] + 1e-8f);
+                ok[k] = xn * cn * arccos2_lut_fast(dm[k] / (xn * cn + 1e-6f));
+            }
+            for (int k = k_ac2; k < k_ac1; ++k) {
+                float cn = sqrtf(cn2[k] + 1e-8f);
+                ok[k] = xn * cn * arccos1_lut_fast(dm[k] / (xn * cn + 1e-6f));
+            }
+            for (int k = k_ac1; k < k_rb1; ++k) ok[k] = fexp_v2(-g_rb1 * std::max(0.f, x2 + cn2[k] - 2.f * dm[k]));
+            for (int k = k_rb1; k < k_rb2; ++k) ok[k] = fexp_v2(-g_rb2 * std::max(0.f, x2 + cn2[k] - 2.f * dm[k]));
+            for (int k = k_rb2; k < K_main; ++k) ok[k] = 1.f / (1.f + g_cau * std::max(0.f, x2 + cn2[k] - 2.f * dm[k]));
+        }
+        for (int k = 0; k < K_lap; ++k) {
+            const float* pk = p_lap + (size_t)k * D_z;
+            float gk = (k < K_lhalf) ? g_lap1 : g_lap2;
+            for (int bi = 0; bi < bt; ++bi) {
+                int b = b0 + bi;
+                const float* z_in = zb + (size_t)b * D_z;
+                float l1 = 0.f;
+                #pragma omp simd reduction(+:l1)
+                for (int d = 0; d < D_z; ++d) l1 += fabsf(z_in[d] - pk[d]);
+                out_K[(size_t)b * K_tot + K_main + k] = fexp_v2(-gk * l1);
+            }
+        }
+    }
+}
+
+extern "C" void build_upper_pairs_cpp(const float* E, int B, int M, float* out_P) {
+    const int P = (M * (M + 1)) / 2;
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < B; ++b) {
+        const float* e = E + (size_t)b * M;
+        float* o = out_P + (size_t)b * P;
+        int k = 0;
+        for (int i = 0; i < M; ++i) {
+            float ei = e[i];
+            for (int j = i; j < M; ++j) {
+                float v = ei * e[j];
+                if (v > 18.f) v = 18.f;
+                else if (v < -18.f) v = -18.f;
+                o[k++] = v;
+            }
+        }
+    }
+}
+
+static inline bool is_complex_k_v2(uint32_t code, int k) {
+    uint16_t seen = 0; int n_di = 0;
+    for (int j = 0; j < k - 1; ++j) {
+        uint16_t bit = (uint16_t)(1u << ((code >> (2 * j)) & 15));
+        if (!(seen & bit)) { seen |= bit; n_di++; }
+    }
+    return n_di >= 4;
+}
+
+struct HomWideIndex {
+    int N_trn, L;
+    uint32_t m16_a, m16_b, m16_c, m15_a, m14_a;
+    std::vector<int32_t> head, post_idx, w_head, w_post_doc;
+    std::vector<float> idf, trn_norm, trn_y4, w_norm;
+};
+
+extern "C" void* hom_wide_build_cpp(
+    const uint8_t* trn_seq, const uint8_t* trn_rc, int N_trn, int L,
+    uint32_t m16_a, uint32_t m16_b, uint32_t m16_c, uint32_t m15_a, uint32_t m14_a,
+    const float* trn_y4_in
+) {
+    const uint32_t NB12 = 16777216u, NB11 = 4194304u, NB10 = 1048576u;
+    const uint32_t OFF0 = 0u, OFF1 = NB12, OFF2 = 2u*NB12, OFF3 = 3u*NB12, OFF4 = 4u*NB12, OFF5 = OFF4 + NB11, TOT_B = OFF5 + NB10;
+
+    HomWideIndex* idx = new HomWideIndex();
+    idx->N_trn = N_trn; idx->L = L;
+    idx->m16_a = m16_a; idx->m16_b = m16_b; idx->m16_c = m16_c; idx->m15_a = m15_a; idx->m14_a = m14_a;
+    idx->trn_y4.assign(trn_y4_in, trn_y4_in + (size_t)N_trn * 4);
+
+    std::vector<int32_t> df(TOT_B, 0), w_df(TOT_B, 0);
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < N_trn; ++i) {
+        for (int st = 0; st < 2; ++st) {
+            const uint8_t* s = (st ? trn_rc : trn_seq) + (size_t)i * L;
+            uint32_t c = 0; int vr = 0;
+            for (int p = 0; p < L; ++p) {
+                uint8_t b = s[p];
+                if (b > 3) { vr = 0; c = 0; continue; }
+                c = (c << 2) | b; vr++;
+                auto cnt_bk = [&](uint32_t bk, int klen, int spn) {
+                    uint32_t msk = (klen == 12) ? 0xFFFFFFu : ((klen == 11) ? 0x3FFFFFu : 0xFFFFFu);
+                    if (!is_complex_k_v2(bk & msk, klen)) return;
+                    __atomic_fetch_add(&df[bk], 1, __ATOMIC_RELAXED);
+                    if (bk < OFF4) {
+                        int w_lo = (p > 56) ? ((p - 56 + 47) / 48) : 0;
+                        int w_hi = std::min(4, (p - spn + 1) / 48);
+                        if (w_hi >= w_lo) __atomic_fetch_add(&w_df[bk], w_hi - w_lo + 1, __ATOMIC_RELAXED);
+                    }
+                };
+                if (vr >= 12) cnt_bk(OFF0 + (c & 0xFFFFFFu), 12, 12);
+                if (vr >= 16) { cnt_bk(OFF1 + _pext_u32(c, m16_a), 12, 16); cnt_bk(OFF2 + _pext_u32(c, m16_b), 12, 16); cnt_bk(OFF3 + _pext_u32(c, m16_c), 12, 16); }
+                if (vr >= 15) cnt_bk(OFF4 + _pext_u32(c & 0x3FFFFFFFu, m15_a), 11, 15);
+                if (vr >= 14) cnt_bk(OFF5 + _pext_u32(c & 0x0FFFFFFFu, m14_a), 10, 14);
+            }
+        }
+    }
+
+    idx->head.assign(TOT_B + 1, 0); idx->w_head.assign(TOT_B + 1, 0); idx->idf.assign(TOT_B, 0.f);
+    int max_12 = std::max(22, N_trn / 6800), max_16 = std::max(18, N_trn / 7800), max_15 = std::max(11, N_trn / 13500), max_14 = std::max(7, N_trn / 21000);
+    #pragma omp parallel for schedule(static)
+    for (int64_t k = 0; k < (int64_t)TOT_B; ++k) {
+        int c = df[k];
+        int max_c = (k < OFF1) ? max_12 : ((k < OFF4) ? max_16 : ((k < OFF5) ? max_15 : max_14));
+        if (c >= 1 && c <= max_c) {
+            idx->head[k + 1] = c;
+            if (k < OFF4 && w_df[k] <= 22) idx->w_head[k + 1] = w_df[k];
+            float sm = (k < OFF1) ? 1.0f : ((k < OFF4) ? 0.94f : ((k < OFF5) ? 0.80f : 0.68f));
+            idx->idf[k] = sm * logf((float)N_trn / (float)(c + 2));
+        }
+    }
+    std::vector<int32_t>().swap(df); std::vector<int32_t>().swap(w_df);
+    for (uint32_t k = 0; k < TOT_B; ++k) { idx->head[k + 1] += idx->head[k]; idx->w_head[k + 1] += idx->w_head[k]; }
+    idx->post_idx.resize(idx->head[TOT_B]); idx->w_post_doc.resize(idx->w_head[TOT_B]);
+    std::vector<int32_t> cur = idx->head, w_cur = idx->w_head;
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < N_trn; ++i) {
+        for (int st = 0; st < 2; ++st) {
+            const uint8_t* s = (st ? trn_rc : trn_seq) + (size_t)i * L;
+            uint32_t c = 0; int vr = 0;
+            for (int p = 0; p < L; ++p) {
+                uint8_t b = s[p];
+                if (b > 3) { vr = 0; c = 0; continue; }
+                c = (c << 2) | b; vr++;
+                auto add_p = [&](uint32_t bk, int spn) {
+                    if (idx->idf[bk] <= 0.f) return;
+                    idx->post_idx[__atomic_fetch_add(&cur[bk], 1, __ATOMIC_RELAXED)] = i;
+                    if (idx->w_head[bk + 1] > idx->w_head[bk]) {
+                        int w_lo = (p > 56) ? ((p - 56 + 47) / 48) : 0;
+                        int w_hi = std::min(4, (p - spn + 1) / 48);
+                        int nw = w_hi - w_lo + 1;
+                        if (nw > 0) {
+                            int32_t wp = __atomic_fetch_add(&w_cur[bk], nw, __ATOMIC_RELAXED);
+                            for (int w = w_lo; w <= w_hi; ++w) idx->w_post_doc[wp++] = i * 5 + (st ? (4 - w) : w);
+                        }
+                    }
+                };
+                if (vr >= 12) add_p(OFF0 + (c & 0xFFFFFFu), 12);
+                if (vr >= 16) { add_p(OFF1 + _pext_u32(c, m16_a), 16); add_p(OFF2 + _pext_u32(c, m16_b), 16); add_p(OFF3 + _pext_u32(c, m16_c), 16); }
+                if (vr >= 15) add_p(OFF4 + _pext_u32(c & 0x3FFFFFFFu, m15_a), 15);
+                if (vr >= 14) add_p(OFF5 + _pext_u32(c & 0x0FFFFFFFu, m14_a), 14);
+            }
+        }
+    }
+    std::vector<int32_t>().swap(cur); std::vector<int32_t>().swap(w_cur);
+
+    idx->trn_norm.assign(N_trn, 1.f); idx->w_norm.assign((size_t)N_trn * 5, 1.f);
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < N_trn; ++i) {
+        float nm2 = 48.f, wn2[5] = {16.f, 16.f, 16.f, 16.f, 16.f};
+        for (int st = 0; st < 2; ++st) {
+            const uint8_t* s = (st ? trn_rc : trn_seq) + (size_t)i * L;
+            uint32_t c = 0; int vr = 0;
+            for (int p = 0; p < L; ++p) {
+                uint8_t b = s[p];
+                if (b > 3) { vr = 0; c = 0; continue; }
+                c = (c << 2) | b; vr++;
+                auto acc_n = [&](uint32_t bk, int spn) {
+                    float w = idx->idf[bk];
+                    if (w <= 0.f) return;
+                    float w2 = w * w; nm2 += w2;
+                    if (idx->w_head[bk + 1] > idx->w_head[bk]) {
+                        int w_lo = (p > 56) ? ((p - 56 + 47) / 48) : 0;
+                        int w_hi = std::min(4, (p - spn + 1) / 48);
+                        for (int wi = w_lo; wi <= w_hi; ++wi) wn2[st ? (4 - wi) : wi] += w2;
+                    }
+                };
+                if (vr >= 12) acc_n(OFF0 + (c & 0xFFFFFFu), 12);
+                if (vr >= 16) { acc_n(OFF1 + _pext_u32(c, m16_a), 16); acc_n(OFF2 + _pext_u32(c, m16_b), 16); acc_n(OFF3 + _pext_u32(c, m16_c), 16); }
+                if (vr >= 15) acc_n(OFF4 + _pext_u32(c & 0x3FFFFFFFu, m15_a), 15);
+                if (vr >= 14) acc_n(OFF5 + _pext_u32(c & 0x0FFFFFFFu, m14_a), 14);
+            }
+        }
+        idx->trn_norm[i] = sqrtf(nm2);
+        for (int w = 0; w < 5; ++w) idx->w_norm[(size_t)i * 5 + w] = sqrtf(wn2[w]);
+    }
+    return (void*)idx;
+}
+
+extern "C" void hom_wide_query_cpp(
+    void* handle, const uint8_t* qry_seq, const uint8_t* qry_rc, int N_qry, float* qry_out
+) {
+    const HomWideIndex* idx = (const HomWideIndex*)handle;
+    const int N_trn = idx->N_trn, L = idx->L, N_wdoc = N_trn * 5;
+    const uint32_t NB12 = 16777216u, NB11 = 4194304u;
+    const uint32_t OFF0 = 0u, OFF1 = NB12, OFF2 = 2u*NB12, OFF3 = 3u*NB12, OFF4 = 4u*NB12, OFF5 = OFF4 + NB11;
+    const uint32_t m16_a = idx->m16_a, m16_b = idx->m16_b, m16_c = idx->m16_c, m15_a = idx->m15_a, m14_a = idx->m14_a;
+    struct Pair { float sim; int32_t j; };
+
+    #pragma omp parallel
+    {
+        std::vector<uint32_t> acc(N_trn, 0u), w_acc(N_wdoc, 0u);
+        std::vector<int32_t> touched, w_touched;
+        touched.reserve(8192); w_touched.reserve(8192);
+        constexpr double SCALE_Q = 1024.0, INV_SCALE_Q = 1.0 / 1024.0;
+        auto pair_cmp = [](const Pair& a, const Pair& b) { return (a.sim != b.sim) ? (a.sim > b.sim) : (a.j < b.j); };
+
+        #pragma omp for schedule(dynamic, 64)
+        for (int q = 0; q < N_qry; ++q) {
+            float* out = qry_out + (size_t)q * 36;
+            memset(out, 0, sizeof(float) * 36);
+            touched.clear();
+            uint32_t q_nm2_u = (uint32_t)(48.0 * SCALE_Q), qw_nm2_u[5];
+            std::vector<uint32_t> win_bks[5];
+            for (int w = 0; w < 5; ++w) { qw_nm2_u[w] = (uint32_t)(16.0 * SCALE_Q); win_bks[w].reserve(160); }
+
+            auto hit_bk = [&](uint32_t bk, int p, int spn, int st) {
+                float idf_v = idx->idf[bk];
+                if (idf_v <= 0.f) return;
+                uint32_t w2u = (uint32_t)lrint((double)idf_v * (double)idf_v * SCALE_Q);
+                if (w2u == 0u) return;
+                q_nm2_u += w2u;
+                for (int32_t pos = idx->head[bk]; pos < idx->head[bk + 1]; ++pos) {
+                    int32_t j = idx->post_idx[pos];
+                    if (acc[j] == 0u) touched.push_back(j);
+                    acc[j] += w2u;
+                }
+                if (idx->w_head[bk + 1] > idx->w_head[bk]) {
+                    int w_lo = (p > 56) ? ((p - 56 + 47) / 48) : 0;
+                    int w_hi = std::min(4, (p - spn + 1) / 48);
+                    for (int wi = w_lo; wi <= w_hi; ++wi) {
+                        int wo = st ? (4 - wi) : wi;
+                        qw_nm2_u[wo] += w2u;
+                        win_bks[wo].push_back(bk);
+                    }
+                }
+            };
+
+            for (int st = 0; st < 2; ++st) {
+                const uint8_t* s = (st ? qry_rc : qry_seq) + (size_t)q * L;
+                uint32_t c = 0; int vr = 0;
+                for (int p = 0; p < L; ++p) {
+                    uint8_t b = s[p];
+                    if (b > 3) { vr = 0; c = 0; continue; }
+                    c = (c << 2) | b; vr++;
+                    if (vr >= 12) hit_bk(OFF0 + (c & 0xFFFFFFu), p, 12, st);
+                    if (vr >= 16) { hit_bk(OFF1 + _pext_u32(c, m16_a), p, 16, st); hit_bk(OFF2 + _pext_u32(c, m16_b), p, 16, st); hit_bk(OFF3 + _pext_u32(c, m16_c), p, 16, st); }
+                    if (vr >= 15) hit_bk(OFF4 + _pext_u32(c & 0x3FFFFFFFu, m15_a), p, 15, st);
+                    if (vr >= 14) hit_bk(OFF5 + _pext_u32(c & 0x0FFFFFFFu, m14_a), p, 14, st);
+                }
+            }
+
+            double inv_qn = INV_SCALE_Q / sqrt((double)q_nm2_u * INV_SCALE_Q);
+            std::vector<Pair> cand;
+            cand.reserve(touched.size());
+            for (int32_t j : touched) {
+                float sim = (float)(((double)acc[j] * inv_qn) / (double)idx->trn_norm[j]);
+                acc[j] = 0u;
+                if (sim > 0.024f) cand.push_back({sim, j});
+            }
+            if (!cand.empty()) {
+                int kk = std::min((int)cand.size(), 56);
+                std::partial_sort(cand.begin(), cand.begin() + kk, cand.end(), pair_cmp);
+                cand.resize(kk);
+                float mx1 = cand[0].sim, mx2 = (kk >= 2) ? cand[1].sim : 0.f;
+                double sw1 = 0.0, sw2 = 0.0, sw3 = 0.0;
+                double y1[4] = {0}, y2[4] = {0}, y3[4] = {0};
+                for (const auto& pr : cand) {
+                    double w1 = (double)pr.sim * (double)pr.sim;
+                    double w2 = (double)fexp_v2(10.f * (pr.sim - mx1)) * w1;
+                    double w3 = (double)fexp_v2(22.f * (pr.sim - mx1)) * (w1 * pr.sim);
+                    sw1 += w1; sw2 += w2; sw3 += w3;
+                    const float* ty = idx->trn_y4.data() + (size_t)pr.j * 4;
+                    for (int c = 0; c < 4; ++c) { y1[c] += w1 * ty[c]; y2[c] += w2 * ty[c]; y3[c] += w3 * ty[c]; }
+                }
+                for (int c = 0; c < 4; ++c) {
+                    out[c] = (float)(y1[c] / (sw1 + 0.05)); out[4 + c] = (float)(y2[c] / (sw2 + 0.03)); out[8 + c] = (float)(y3[c] / (sw3 + 0.02));
+                }
+                out[12] = mx1; out[13] = mx2;
+                out[14] = (float)log1p(sw1); out[15] = (float)log1p(sw2); out[16] = (float)log1p(sw3);
+                out[17] = log1pf((float)cand.size());
+            }
+
+            double win_pred[5][4] = {{0}}, win_sim[5] = {0}, win_sw[5] = {0};
+            for (int wo = 0; wo < 5; ++wo) {
+                w_touched.clear();
+                for (uint32_t bk : win_bks[wo]) {
+                    uint32_t w2u = (uint32_t)lrint((double)idx->idf[bk] * (double)idx->idf[bk] * SCALE_Q);
+                    for (int32_t pos = idx->w_head[bk]; pos < idx->w_head[bk + 1]; ++pos) {
+                        int32_t doc = idx->w_post_doc[pos];
+                        if (w_acc[doc] == 0u) w_touched.push_back(doc);
+                        w_acc[doc] += w2u;
+                    }
+                }
+                double inv_wqn = INV_SCALE_Q / sqrt((double)qw_nm2_u[wo] * INV_SCALE_Q);
+                std::vector<Pair> wcand;
+                wcand.reserve(w_touched.size());
+                for (int32_t doc : w_touched) {
+                    float sim = (float)(((double)w_acc[doc] * inv_wqn) / (double)idx->w_norm[doc]);
+                    w_acc[doc] = 0u;
+                    if (sim > 0.045f) wcand.push_back({sim, doc});
+                }
+                if (!wcand.empty()) {
+                    int kk = std::min((int)wcand.size(), 40);
+                    std::partial_sort(wcand.begin(), wcand.begin() + kk, wcand.end(), pair_cmp);
+                    wcand.resize(kk);
+                    float mx = wcand[0].sim;
+                    win_sim[wo] = (double)mx;
+                    double sw = 0.0;
+                    for (const auto& pr : wcand) {
+                        double wt = (double)fexp_v2(13.f * (pr.sim - mx)) * ((double)pr.sim * (double)pr.sim);
+                        sw += wt;
+                        const float* wy = idx->trn_y4.data() + (size_t)(pr.j / 5) * 4;
+                        for (int c = 0; c < 4; ++c) win_pred[wo][c] += wt * (double)wy[c];
+                    }
+                    win_sw[wo] = sw;
+                    for (int c = 0; c < 4; ++c) win_pred[wo][c] /= (sw + 0.04);
+                }
+            }
+            double mx_ws = 0.0;
+            for (int w = 0; w < 5; ++w) if (win_sim[w] > mx_ws) mx_ws = win_sim[w];
+            double ew[5];
+            for (int w = 0; w < 5; ++w) ew[w] = (win_sim[w] > 0.0) ? (double)fexp_v2(15.f * (float)(win_sim[w] - mx_ws)) * win_sim[w] : 0.0;
+            double sew = (ew[0] + ew[4]) + (ew[1] + ew[3]) + ew[2] + 1e-4;
+            double ssw = (win_sim[0] + win_sim[4]) + (win_sim[1] + win_sim[3]) + win_sim[2] + 1e-4;
+            for (int c = 0; c < 4; ++c) {
+                double p_uni = (win_pred[0][c] + win_pred[4][c]) + (win_pred[1][c] + win_pred[3][c]) + win_pred[2][c];
+                double p_sim = (win_sim[0]*win_pred[0][c] + win_sim[4]*win_pred[4][c]) + (win_sim[1]*win_pred[1][c] + win_sim[3]*win_pred[3][c]) + win_sim[2]*win_pred[2][c];
+                double p_top = (ew[0]*win_pred[0][c] + ew[4]*win_pred[4][c]) + (ew[1]*win_pred[1][c] + ew[3]*win_pred[3][c]) + ew[2]*win_pred[2][c];
+                out[18 + c] = (float)(p_uni * 0.20); out[22 + c] = (float)(p_sim / ssw); out[26 + c] = (float)(p_top / sew);
+            }
+            out[30] = (float)mx_ws; out[31] = (float)ssw;
+            out[32] = (float)std::max(win_sim[0], win_sim[4]);
+            out[33] = (float)std::max(win_sim[1], win_sim[3]);
+            out[34] = (float)win_sim[2];
+            out[35] = (float)log1p((win_sw[0] + win_sw[4]) + (win_sw[1] + win_sw[3]) + win_sw[2]);
+        }
+    }
+}
+
+extern "C" void hom_wide_free_cpp(void* handle) {
+    if (handle) delete (HomWideIndex*)handle;
+}
+"""
+
+
+def compile_hl_v2_lib():
+    so_path = os.path.join(CACHE_DIR, "libhl_v2_core6.so")
+    cpp_path = os.path.join(CACHE_DIR, "hl_v2_core6.cpp")
+    need_build = True
+    if os.path.exists(so_path) and os.path.exists(cpp_path):
+        with open(cpp_path, "r") as f:
+            if f.read() == CPP_HL_V2:
+                need_build = False
+    if need_build:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(cpp_path, "w") as f:
+            f.write(CPP_HL_V2)
+        sp.check_call([
+            "g++", "-O3", "-march=native", "-mbmi2", "-fopenmp",
+            "-shared", "-fPIC", cpp_path, "-o", so_path,
+        ])
+    lib = ct.CDLL(so_path)
+    lib.hom_wide_build_cpp.restype = ct.c_void_p
+    lib.hom_wide_build_cpp.argtypes = [
+        ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
+        ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.c_uint32,
+        ct.c_void_p,
+    ]
+    lib.hom_wide_query_cpp.restype = None
+    lib.hom_wide_query_cpp.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_void_p]
+    lib.hom_wide_free_cpp.restype = None
+    lib.hom_wide_free_cpp.argtypes = [ct.c_void_p]
+    return lib
+
+
+class _HomWideHandle:
+    def __init__(self, lib, raw_ptr):
+        self.lib = lib
+        self.handle = ct.c_void_p(raw_ptr)
+
+    def __del__(self):
+        if getattr(self, "handle", None) and self.handle.value:
+            self.lib.hom_wide_free_cpp(self.handle)
+            self.handle = ct.c_void_p(0)
+
+
+def _v2_fast_savez(path, **arrays):
+    with _zipfile.ZipFile(path, mode="w", compression=_zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for k, v in arrays.items():
+            va = np.asarray(v)
+            if va.ndim > 0:
+                va = np.ascontiguousarray(va)
+            with zf.open(f"{k}.npy", mode="w", force_zip64=True) as fp:
+                np.lib.format.write_array(fp, va)
+
+
+def _v2_quantize_rows_i8(W_f32, keep_frac=1.0, weight_vec=None):
+    W = np.asarray(W_f32, dtype=np.float32)
+    rmax = np.abs(W).max(axis=1)
+    if keep_frac < 0.9999:
+        imp = rmax * weight_vec if weight_vec is not None else rmax
+        thr = float(np.quantile(imp, 1.0 - keep_frac))
+        W = W.copy()
+        W[imp < thr] = 0.0
+        rmax = np.abs(W).max(axis=1)
+    sc = (rmax / 127.0).astype(np.float16)
+    sc32 = np.maximum(sc.astype(np.float32), 1e-12)
+    q8 = np.clip(np.rint(W / sc32[:, None]), -127, 127).astype(np.int8)
+    q8[sc == 0] = 0
+    return sc, q8
+
+
+def _v2_dequantize_rows_i8(sc_f16, q8_i8):
+    return np.ascontiguousarray(q8_i8.astype(np.float32) * sc_f16.astype(np.float32)[:, None], dtype=np.float32)
+
+
+def _v2_pack_active_mask(remap, V_raw):
+    return np.packbits((remap[:V_raw] >= 0).astype(np.uint8)), np.int32(V_raw)
+
+
+def _v2_unpack_active_mask(pack_mask, V_raw):
+    v_n = int(np.asarray(V_raw).item())
+    keep = np.unpackbits(pack_mask)[:v_n].astype(bool)
+    remap = np.full(v_n, -1, dtype=np.int32)
+    remap[keep] = np.arange(int(keep.sum()), dtype=np.int32)
+    return np.ascontiguousarray(remap, np.int32)
+
+
+def _v2_canon_map_vec(k, filter_low_di=False):
+    n = 1 << (2 * k)
+    codes = np.arange(n, dtype=np.uint32)
+    rc = np.zeros(n, dtype=np.uint32)
+    tmp = codes.copy()
+    for _ in range(k):
+        rc = (rc << np.uint32(2)) | (np.uint32(3) - (tmp & np.uint32(3)))
+        tmp >>= np.uint32(2)
+    can = np.minimum(codes, rc)
+    valid = np.ones(n, dtype=bool)
+    if filter_low_di:
+        seen = np.zeros(n, dtype=np.uint16)
+        for j in range(k - 1):
+            d2 = (codes >> np.uint32(2 * j)) & np.uint32(15)
+            seen |= (np.uint16(1) << d2.astype(np.uint16))
+        x = seen.astype(np.uint32)
+        x = x - ((x >> 1) & 0x5555)
+        x = (x & 0x3333) + ((x >> 2) & 0x3333)
+        n_di = (((x + (x >> 4)) & 0x0F0F) * 0x0101 >> 8) & 0xFF
+        valid = (n_di >= 3)
+    uniq = np.unique(can[valid])
+    lut = np.full(n, -1, dtype=np.int32)
+    lut[valid] = np.searchsorted(uniq, can[valid]).astype(np.int32)
+    return np.ascontiguousarray(lut, np.int32), len(uniq)
+
+
+def _v2_build_pext32_masks(pats):
+    pext = np.zeros(len(pats), dtype=np.uint32)
+    spn = np.zeros(len(pats), dtype=np.int32)
+    for m, pat in enumerate(pats):
+        S = len(pat)
+        spn[m] = S
+        pm = 0
+        for j, ch in enumerate(pat):
+            if ch == "X":
+                pm |= (3 << (2 * (S - 1 - j)))
+        pext[m] = np.uint32(pm)
+    return np.ascontiguousarray(pext, np.uint32), np.ascontiguousarray(spn, np.int32)
+
+
+def _v2_build_pext64_masks(pats, expect_palindrome=True):
+    pext = np.zeros(len(pats), dtype=np.uint64)
+    spn = np.zeros(len(pats), dtype=np.int32)
+    for m, pat in enumerate(pats):
+        S = len(pat)
+        if expect_palindrome:
+            assert pat == pat[::-1]
+        else:
+            assert pat != pat[::-1]
+        spn[m] = S
+        pm = np.uint64(0)
+        for j, ch in enumerate(pat):
+            if ch == "X":
+                pm |= (np.uint64(3) << np.uint64(2 * (S - 1 - j)))
+        pext[m] = pm
+    return np.ascontiguousarray(pext, np.uint64), np.ascontiguousarray(spn, np.int32)
+
+
+def _v2_pool_fe15(Un_3d):
+    fe = Un_3d[:, :, 256:320]
+    out15 = np.empty((len(fe), 15, 64), np.float32)
+    for m_i in range(15):
+        c = 2 * m_i
+        out15[:, m_i, :] = (
+            0.32 * fe[:, c, :]
+            + 0.22 * (fe[:, max(0, c - 1), :] + fe[:, min(28, c + 1), :])
+            + 0.12 * (fe[:, max(0, c - 2), :] + fe[:, min(28, c + 2), :])
+        )
+    return out15
+
+
+def _v2_build_hom36_meta(p_par, hm36):
+    p_c = np.clip(p_par, np.float32(-3.5), np.float32(6.5))
+    sd, sh = p_c[:, 0:1], p_c[:, 1:2]
+    s_whole = hm36[:, 12:13]
+    s_win = hm36[:, 30:31]
+    s_flk = hm36[:, 32:33]
+    gw1 = np.maximum(np.float32(0.0), s_whole - np.float32(0.05))
+    gw2 = np.maximum(np.float32(0.0), s_whole - np.float32(0.13))
+    gw3 = np.maximum(np.float32(0.0), s_whole - np.float32(0.24))
+    gs1 = np.maximum(np.float32(0.0), s_win - np.float32(0.08))
+    gs2 = np.maximum(np.float32(0.0), s_win - np.float32(0.18))
+    gs3 = np.maximum(np.float32(0.0), s_win - np.float32(0.30))
+    gfl = np.maximum(np.float32(0.0), s_flk - np.float32(0.10))
+    return np.hstack([
+        hm36,
+        gw1 * hm36[:, :12], gw2 * hm36[:, :12], gw3 * hm36[:, :12],
+        gs1 * hm36[:, 18:30], gs2 * hm36[:, 18:30], gs3 * hm36[:, 18:30],
+        gfl * hm36[:, 18:30],
+        gw1 * p_c, gw2 * p_c, gs1 * p_c, gs2 * p_c, gfl * p_c,
+        gw1 * (sd - sh), gs1 * (sd - sh),
+    ]).astype(np.float32)
+
+
+def load_checkpoint(checkpoint_dir):
+    s4_path = os.path.join(checkpoint_dir, "hl_v2_stage4.npz")
+    if not os.path.exists(s4_path):
+        return load_checkpoint_v1(checkpoint_dir)
+
+    lib_v1 = compile_hl_lib()
+    lib_v2 = compile_hl_v2_lib()
+
+    param_shards = [
+        "hl_v2_base.npz", "hl_v2_eng_k.npz", "hl_v2_eng_j.npz",
+        "hl_v2_eng_f.npz", "hl_v2_eng_b.npz", "hl_v2_eng_g.npz", "hl_v2_stage4.npz",
+    ]
+    hom_path = os.path.join(checkpoint_dir, "hl_v2_homology.npz")
+    p_mib = sum(os.path.getsize(os.path.join(checkpoint_dir, fn)) for fn in param_shards) / (1024.0 * 1024.0)
+    f_mib = p_mib + os.path.getsize(hom_path) / (1024.0 * 1024.0)
+
+    cb = {k: v for k, v in np.load(os.path.join(checkpoint_dir, "hl_v2_base.npz")).items()}
+    ck = {k: v for k, v in np.load(os.path.join(checkpoint_dir, "hl_v2_eng_k.npz")).items()}
+    cj = {k: v for k, v in np.load(os.path.join(checkpoint_dir, "hl_v2_eng_j.npz")).items()}
+    cf = {k: v for k, v in np.load(os.path.join(checkpoint_dir, "hl_v2_eng_f.npz")).items()}
+    cbp = {k: v for k, v in np.load(os.path.join(checkpoint_dir, "hl_v2_eng_b.npz")).items()}
+    cg = {k: v for k, v in np.load(os.path.join(checkpoint_dir, "hl_v2_eng_g.npz")).items()}
+    cs4 = {k: v for k, v in np.load(s4_path).items()}
+    ch = {k: v for k, v in np.load(hom_path).items()}
+
+    # 1. HL v1 7-view base static maps
+    at5, m5, n5, m6, n6, m7, n7, m8, n8, mg, ngc = build_static_e1_maps()
+    m4, _ = _cmap(4)
+
+    def lmp(na, tp, mp):
+        lt = np.full(na, -1, np.int32)
+        lt[tp] = np.arange(len(tp), dtype=np.int32)
+        return np.ascontiguousarray(lt[mp], np.int32)
+
+    pext126, span126, _, _ = build_126_gkm_maps()
+    pext32, span32, _, _ = build_32_helical_dimer_gkm8_masks()
+    m7_9a, tri_rep_cls = build_e9a_static_tables()
+    F15 = build_exact_parity_dct15()
+    lL1 = np.ascontiguousarray(cb["e1_lL"], np.float32)
+    lM1 = np.ascontiguousarray(cb["e1_lM256"], np.float32)
+    lR1 = np.ascontiguousarray(cb["e1_lR"], np.float32)
+    rl1 = np.ascontiguousarray(cb["e1_roles"], np.int32)
+    idx48 = cb["e2_idx48"]
+    C_win = cb["e3_C_win"].astype(np.float32)
+    c_unit = C_win / (np.linalg.norm(C_win, axis=1, keepdims=True) + np.float32(1e-6))
+
+    # 2. Shared canonical k-mer maps (k=3..11) and 256 Wide PWMs
+    c3, _ = _v2_canon_map_vec(3); c4, _ = _v2_canon_map_vec(4); c5, _ = _v2_canon_map_vec(5)
+    c6, _ = _v2_canon_map_vec(6); c7, _ = _v2_canon_map_vec(7); c8, _ = _v2_canon_map_vec(8)
+    c9, _ = _v2_canon_map_vec(9); c10, _ = _v2_canon_map_vec(10, True); c11, _ = _v2_canon_map_vec(11, True)
+    lL_256 = np.ascontiguousarray(cg["lL_256"].astype(np.float32))
+    lM_256 = np.ascontiguousarray(cg["lM_256"].astype(np.float32))
+    lR_256 = np.ascontiguousarray(cg["lR_256"].astype(np.float32))
+    mu_pot_256 = np.ascontiguousarray(cg["mu_pot_256"], np.float32)
+
+    # 3. Engine K unpacked tables
+    mk_m6, mk_s6 = _v2_build_pext64_masks(["XXX.XXX", "XXX..XXX", "XXX...XXX", "XXX.....XXX", "XX..XX..XX", "X.XXXX.X"], True)
+    mk_m7, mk_s7 = _v2_build_pext64_masks(["XXX.X.XXX", "XXX..X..XXX", "XX.XXX.XX", "XX..XXX..XX", "XX...XXX...XX"], True)
+    mk_m8, mk_s8 = _v2_build_pext64_masks(["XXXX.XXXX", "XXXX..XXXX", "XXXX....XXXX", "XXXX......XXXX", "XXXX.........XXXX", "XXX..XX..XXX", "XX..XXXX..XX"], True)
+    mk_remap = _v2_unpack_active_mask(ck["pack_mask"], ck["V_raw"])
+    mk_fs = np.ascontiguousarray(ck["feat_scale"].astype(np.float32))
+    mk_W16 = _v2_dequantize_rows_i8(ck["w_sc16"], ck["w_q16"])
+    mk_W8 = np.ascontiguousarray(mk_W16[:, :8], np.float32)
+    C45 = ck["C45"].astype(np.float32)
+    C19 = ck["C19"].astype(np.float32)
+
+    # 4. Engine J unpacked tables
+    hj_m6s, hj_s6s = _v2_build_pext64_masks(["XXX.XXX", "XXX..XXX", "XXX...XXX", "XXX.....XXX"], True)
+    hj_m6a, hj_s6a = _v2_build_pext64_masks(["XXXXX.X", "XXXX.XX", "XXXX..XX", "XXX.X.XX"], False)
+    hj_m7s, hj_s7s = _v2_build_pext64_masks(["XXX.X.XXX", "XX..XXX..XX"], True)
+    hj_m7a, hj_s7a = _v2_build_pext64_masks(["XXXXXX.X", "XXXXX.XX", "XXXX.XXX", "XXXXX..XX", "XXXX..XXX", "XXXX.X.XX"], False)
+    hj_m8s, hj_s8s = _v2_build_pext64_masks([
+        "XXXX...XXXX", "XXXX.....XXXX", "XXXX........XXXX", "XXXX..........XXXX", "XXXX.............XXXX",
+        "XXXX................XXXX", "XXXX..................XXXX", "XXXX....................XXXX", "XXXX.......................XXXX", "XXX.X.........X.XXX",
+    ], True)
+    hj_m8a, hj_s8a = _v2_build_pext64_masks([
+        "XXXXX....XXX", "XXXXX........XXX", "XXXXX.............XXX", "XXXXX................XXX", "XXXXX...................XXX", "XXXXX......................XXX",
+    ], False)
+    hj_remap = _v2_unpack_active_mask(cj["pack_mask"], cj["V_raw"])
+    hj_fs = np.ascontiguousarray(cj["feat_scale"].astype(np.float32))
+    hj_W16 = _v2_dequantize_rows_i8(cj["w_sc16"], cj["w_q16"])
+    hj_W8 = np.ascontiguousarray(hj_W16[:, :8], np.float32)
+    C2_j = cj["C2"].astype(np.float32)
+
+    # 5. Engine F unpacked tables
+    mg_p6, mg_s6 = _v2_build_pext32_masks(["XXX.XXX", "XXX..XXX", "XXX....XXX", "XX..XX..XX"])
+    mg_p7, mg_s7 = _v2_build_pext32_masks(["XXX.X.XXX", "XXX..X..XXX", "XX.XXX.XX", "XX..XXX..XX"])
+    mg_p8, mg_s8 = _v2_build_pext32_masks(["XXXX.XXXX", "XXXX..XXXX", "XXXX....XXXX", "XXXX......XXXX", "XXX..XX..XXX", "XX..XXXX..XX"])
+    mg_remap = _v2_unpack_active_mask(cf["pack_mask"], cf["V_raw"])
+    mg_fs = np.ascontiguousarray(cf["feat_scale"].astype(np.float32))
+    mg_W16 = _v2_dequantize_rows_i8(cf["w_sc16"], cf["w_q16"])
+    mg_W8 = np.ascontiguousarray(mg_W16[:, :8], np.float32)
+    Cf2 = cf["C_f2"].astype(np.float32)
+
+    # 6. Engine B unpacked mismatch-diffused tables (0 stored sequences)
+    bp_tabs = {}
+    for k_len in (6, 7, 8, 9, 10, 11):
+        cm_k, _ = _v2_canon_map_vec(k_len, filter_low_di=False)
+        bp_tabs[k_len] = np.ascontiguousarray(_v2_dequantize_rows_i8(cbp[f"tab{k_len}_sc"], cbp[f"tab{k_len}_q8"])[cm_k], np.float32)
+    C_meso = cbp["C_meso"].astype(np.float32)
+    C4_bp = cbp["C4"].astype(np.float32)
+
+    # 7. Engine G unpacked tables
+    pw_remap = _v2_unpack_active_mask(cg["pack_mask"], cg["V_raw"])
+    pw_fs = np.ascontiguousarray(cg["feat_scale"].astype(np.float32))
+    pw_W16 = _v2_dequantize_rows_i8(cg["w_sc16"], cg["w_q16"])
+    Cg2 = cg["C_g2"].astype(np.float32)
+
+    # 8. Stage 4+5 RKHS prototype preparation
+    def prep_s4(P_f16, pr_f16, g_vec, W_f16, b_f32, K_main, K_lap):
+        pr = pr_f16.astype(np.float32)
+        return {
+            "Pz": P_f16.astype(np.float32),
+            "Pm_T": np.ascontiguousarray(pr[:K_main].T, np.float32),
+            "cn2": np.ascontiguousarray((pr[:K_main] ** 2).sum(1), np.float32),
+            "Plap": np.ascontiguousarray(pr[K_main:], np.float32),
+            "g": g_vec.astype(np.float32),
+            "W": W_f16.astype(np.float32),
+            "b": b_f32.astype(np.float32),
+            "K_main": K_main, "K_lap": K_lap,
+            "k_ac2": (K_main * 3) // 8, "k_ac1": (K_main * 4) // 8,
+            "k_rb1": (K_main * 6) // 8, "k_rb2": (K_main * 7) // 8,
+        }
+
+    # 9. Build 6-Seed Dual-Resolution Homology Index
+    s_trn, r_trn = unpack_nibbles(ch["seq_nibbles"], L=249)
+    ty4 = np.ascontiguousarray(ch["ty4_f16"], np.float32)
+    raw_hom = lib_v2.hom_wide_build_cpp(
+        _ptr(s_trn), _ptr(r_trn), len(s_trn), 249,
+        ct.c_uint32(pext_mask_from_str("XXX.X.XXXX.X.XXX")),
+        ct.c_uint32(pext_mask_from_str("XX.XX.XXXX.XX.XX")),
+        ct.c_uint32(pext_mask_from_str("XXX..XXXXXX..XXX")),
+        ct.c_uint32(pext_mask_from_str("XXX.XX.X.XX.XXX")),
+        ct.c_uint32(pext_mask_from_str("XXX..XXXX..XXX")),
+        _ptr(ty4),
+    )
+
+    return {
+        "version": "v2",
+        "lib_v1": lib_v1,
+        "lib_v2": lib_v2,
+        "parametric_mib": p_mib,
+        "full_mib": f_mib,
+        # Base v1
+        "cb": cb, "at5": at5, "m4": m4, "m5": m5, "n5": n5, "m6": m6, "n6": n6,
+        "lL1": lL1, "lM1": lM1, "lR1": lR1, "rl1": rl1, "M1": len(rl1),
+        "lL48": np.ascontiguousarray(lL1[idx48]), "lM48": np.ascontiguousarray(lM1[idx48]),
+        "lR48": np.ascontiguousarray(lR1[idx48]), "rl48": np.ascontiguousarray(rl1[idx48]),
+        "e1_s6z": lmp(n6, cb["e1_t6z"], m6), "e1_k6z": len(cb["e1_t6z"]),
+        "e1_s7": lmp(n7, cb["e1_t7"], m7), "e1_k7": len(cb["e1_t7"]),
+        "e1_s8": lmp(n8, cb["e1_t8"], m8), "e1_k8": len(cb["e1_t8"]),
+        "e1_sg": lmp(ngc, cb["e1_tgk"], mg),
+        "pext126": pext126, "span126": span126,
+        "e2_s7": unpack_sparse_lut(cb["e2_s7_n"], cb["e2_s7_i"], cb["e2_s7_v"]),
+        "e2_s8": unpack_sparse_lut(cb["e2_s8_n"], cb["e2_s8_i"], cb["e2_s8_v"]),
+        "e2_s9": unpack_sparse_lut(cb["e2_s9_n"], cb["e2_s9_i"], cb["e2_s9_v"]),
+        "e2_sg": unpack_sparse_lut(cb["e2_sg_n"], cb["e2_sg_i"], cb["e2_sg_v"]),
+        "C_win_416_T": np.ascontiguousarray(C_win[:416].T, np.float32),
+        "c_n2_1d": np.ascontiguousarray((C_win[:416] ** 2).sum(1), np.float32),
+        "c_unit_T": np.ascontiguousarray(c_unit[416:].T, np.float32),
+        "sel_pair_arr": np.ascontiguousarray([*range(20), 64, 66, 68, 69, 70, 71, 72, 78], dtype=np.int32),
+        "F15": F15, "pext32": pext32, "span32": span32,
+        "e6_sg8": unpack_sparse_lut(cb["e6_sg8_n"], cb["e6_sg8_i"], cb["e6_sg8_v"]),
+        "e6_s10": unpack_sparse_lut(cb["e6_s10_n"], cb["e6_s10_i"], cb["e6_s10_v"]),
+        "m7_9a": m7_9a, "tri_rep_cls": tri_rep_cls,
+        # Shared v2 maps
+        "c3": c3, "c4": c4, "c5": c5, "c6": c6, "c7": c7, "c8": c8, "c9": c9, "c10": c10, "c11": c11,
+        "lL_256": lL_256, "lM_256": lM_256, "lR_256": lR_256, "mu_pot_256": mu_pot_256,
+        # Engine K
+        "ck": ck, "mk_m6": mk_m6, "mk_s6": mk_s6, "mk_m7": mk_m7, "mk_s7": mk_s7, "mk_m8": mk_m8, "mk_s8": mk_s8,
+        "mk_remap": mk_remap, "mk_fs": mk_fs, "mk_W16": mk_W16, "mk_W8": mk_W8,
+        "C45_ET": np.ascontiguousarray(C45[:, :38].T, np.float32), "C45_OT": np.ascontiguousarray(C45[:, 38:].T, np.float32), "c45_n2": np.ascontiguousarray((C45 ** 2).sum(1), np.float32),
+        "C19_ET": np.ascontiguousarray(C19[:, :52].T, np.float32), "C19_OT": np.ascontiguousarray(C19[:, 52:].T, np.float32), "c19_n2": np.ascontiguousarray((C19 ** 2).sum(1), np.float32),
+        # Engine J
+        "cj": cj, "hj_m6s": hj_m6s, "hj_s6s": hj_s6s, "hj_m6a": hj_m6a, "hj_s6a": hj_s6a,
+        "hj_m7s": hj_m7s, "hj_s7s": hj_s7s, "hj_m7a": hj_m7a, "hj_s7a": hj_s7a,
+        "hj_m8s": hj_m8s, "hj_s8s": hj_s8s, "hj_m8a": hj_m8a, "hj_s8a": hj_s8a,
+        "hj_remap": hj_remap, "hj_fs": hj_fs, "hj_W16": hj_W16, "hj_W8": hj_W8,
+        "C2j_ET": np.ascontiguousarray(C2_j[:, :52].T, np.float32), "C2j_OT": np.ascontiguousarray(C2_j[:, 52:].T, np.float32), "c2j_n2": np.ascontiguousarray((C2_j ** 2).sum(1), np.float32),
+        # Engine F
+        "cf": cf, "mg_p6": mg_p6, "mg_s6": mg_s6, "mg_p7": mg_p7, "mg_s7": mg_s7, "mg_p8": mg_p8, "mg_s8": mg_s8,
+        "mg_remap": mg_remap, "mg_fs": mg_fs, "mg_W16": mg_W16, "mg_W8": mg_W8,
+        "Cf2_ET": np.ascontiguousarray(Cf2[:, :264].T, np.float32), "Cf2_OT": np.ascontiguousarray(Cf2[:, 264:].T, np.float32), "cf2_n2": np.ascontiguousarray((Cf2 ** 2).sum(1), np.float32),
+        # Engine B
+        "cbp": cbp, "bp_tabs": bp_tabs,
+        "bp_lL": np.ascontiguousarray(cbp["lL"].astype(np.float32)),
+        "bp_lM": np.ascontiguousarray(cbp["lM256"].astype(np.float32)),
+        "bp_lR": np.ascontiguousarray(cbp["lR"].astype(np.float32)),
+        "bp_rl": np.ascontiguousarray(cbp["roles"], np.int32),
+        "Cm_ET": np.ascontiguousarray(C_meso[:, :288].T, np.float32), "Cm_OT": np.ascontiguousarray(C_meso[:, 288:].T, np.float32),
+        "C4b_ET": np.ascontiguousarray(C4_bp[:, :800].T, np.float32), "C4b_OT": np.ascontiguousarray(C4_bp[:, 800:].T, np.float32), "c4b_n2": np.ascontiguousarray((C4_bp ** 2).sum(1), np.float32),
+        # Engine G
+        "cg": cg, "pw_remap": pw_remap, "pw_fs": pw_fs, "pw_W16": pw_W16,
+        "Cg2_ET": np.ascontiguousarray(Cg2[:, :176].T, np.float32), "Cg2_OT": np.ascontiguousarray(Cg2[:, 176:].T, np.float32), "cg2_n2": np.ascontiguousarray((Cg2 ** 2).sum(1), np.float32),
+        # Stage 4+5 & Homology
+        "cs4": cs4,
+        "s4_m2": prep_s4(cs4["P_m2"], cs4["pr_m2"], cs4["g_m2"], cs4["W_m2_eff"], cs4["b_m2_eff"], 6656, 1280),
+        "s4_m3d": prep_s4(cs4["P_m3d"], cs4["pr_m3d"], cs4["g_m3d"], cs4["W_m3d_eff"], cs4["b_m3d_eff"], 5120, 1024),
+        "s4_m3h": prep_s4(cs4["P_m3h"], cs4["pr_m3h"], cs4["g_m3h"], cs4["W_m3h_eff"], cs4["b_m3h_eff"], 4096, 1024),
+        "s4_m5": prep_s4(cs4["P_m5"], cs4["pr_m5"], cs4["g_m5"], cs4["W_m5_eff"], cs4["b_m5_eff"], 5120, 1024),
+        "ch": ch,
+        "hom_handle": _HomWideHandle(lib_v2, raw_hom),
+    }
+
+
+def predict_parametric(model, seq_u8, rc_u8):
+    if model.get("version") != "v2":
+        return predict_parametric_v1(model, seq_u8, rc_u8)
+
+    lib1 = model["lib_v1"]
+    lib2 = model["lib_v2"]
+    cb = model["cb"]; ck = model["ck"]; cj = model["cj"]; cf = model["cf"]; cbp = model["cbp"]; cg = model["cg"]; cs4 = model["cs4"]
+
+    seq_u8 = np.ascontiguousarray(seq_u8, np.uint8)
+    rc_u8 = np.ascontiguousarray(rc_u8, np.uint8)
+    N, L = seq_u8.shape
+    pred_out = np.empty((N, 2), dtype=np.float32)
+
+    W1_1 = cb["e1_W1"].astype(np.float32); b1_1 = cb["e1_b1"].astype(np.float32)
+    WA = np.ascontiguousarray(cb["e2_WA"], np.float32); bA = np.ascontiguousarray(cb["e2_bA"], np.float32)
+    WB = np.ascontiguousarray(cb["e2_WB"], np.float32); bB = np.ascontiguousarray(cb["e2_bB"], np.float32)
+    W3 = cb["e3_W3"].astype(np.float32); b3 = cb["e3_b3"].astype(np.float32)
+    W6 = cb["e6_W6"].astype(np.float32); b6 = cb["e6_b6"].astype(np.float32)
+    W7 = cb["e7_W7"].astype(np.float32); b7 = cb["e7_b7"].astype(np.float32)
+    W9 = cb["e9_W9a"].astype(np.float32); b9 = cb["e9_b9a"].astype(np.float32)
+    cmu1 = cb["v1_cmu"].astype(np.float32); csd1 = cb["v1_csd"].astype(np.float32)
+    D_e1 = W1_1.shape[0]; D_Z1 = 4 * model["M1"] + 64 + 40
+
+    H_lim = int(np.asarray(cs4["H_lim"]).item())
+    ep_idx = cs4["ep_idx"]; M_ep = len(ep_idx); P_pairs = (M_ep * (M_ep + 1)) // 2
+    gate_idx = cs4["gate_idx"]
+    lin_m1_idx = cs4["lin_m1_idx"]
+    lin_m2_idx = cs4["lin_m2_idx"]
+    W_m1_eff = cs4["W_m1_eff"].astype(np.float32); b_m1_eff = cs4["b_m1_eff"].astype(np.float32)
+    knots19 = np.linspace(-1.8, 4.0, 19, dtype=np.float32)
+    s2 = np.float32(0.70710678)
+
+    def eval_s4_krr(Mb, Lin_b, cfg):
+        B = len(Mb)
+        zb = np.ascontiguousarray(Mb @ cfg["Pz"], np.float32)
+        zn2 = np.ascontiguousarray((zb * zb).sum(1), np.float32)
+        dm = np.ascontiguousarray(zb @ cfg["Pm_T"], np.float32)
+        ok = np.empty((B, cfg["K_main"] + cfg["K_lap"]), np.float32)
+        g = cfg["g"]
+        lib2.eval_hybrid_arccos_rbf_lap_cpp(
+            _ptr(zb), zb.shape[1], _ptr(dm), _ptr(zn2), _ptr(cfg["cn2"]), cfg["K_main"],
+            _ptr(cfg["Plap"]), cfg["K_lap"], B,
+            cfg["k_ac2"], cfg["k_ac1"], cfg["k_rb1"], cfg["k_rb2"],
+            ct.c_float(g[0]), ct.c_float(g[1]), ct.c_float(g[2]), ct.c_float(g[3]), ct.c_float(g[4]),
+            _ptr(ok),
+        )
+        return np.hstack([Lin_b, ok]) @ cfg["W"] + cfg["b"]
+
+    chunk = 1024
+    for a in range(0, N, chunk):
+        e = min(a + chunk, N); B = e - a
+        sb = np.ascontiguousarray(seq_u8[a:e]); rb = np.ascontiguousarray(rc_u8[a:e])
+
+        # --- 1. HL v1 7-View Base ---
+        x1, z1 = np.empty((B, D_e1), np.float32), np.empty((B, D_Z1), np.float32)
+        lib1.extract_e1_fused(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["lL1"]), _ptr(model["lM1"]), _ptr(model["lR1"]), _ptr(model["rl1"]), model["M1"],
+            _ptr(model["at5"]), _ptr(model["m5"]), model["n5"], _ptr(model["m6"]), model["n6"],
+            _ptr(model["e1_s6z"]), model["e1_k6z"], _ptr(model["e1_s7"]), model["e1_k7"], _ptr(model["e1_s8"]), model["e1_k8"], _ptr(model["e1_sg"]),
+            _ptr(x1), D_e1, _ptr(z1), D_Z1,
+        )
+        s1v2 = x1 @ W1_1 + b1_1
+        pA, pB, xf, uw = np.empty((B, 10), np.float32), np.empty((B, 10), np.float32), np.empty((B, 570), np.float32), np.empty((B, 15, 80), np.float32)
+        lib1.extract_cholesky_field_and_15win(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["m4"]), _ptr(model["m5"]), _ptr(model["m6"]),
+            _ptr(model["e2_s7"]), 1400, _ptr(model["e2_s8"]), 1400, _ptr(model["e2_s9"]), 800,
+            _ptr(model["pext126"]), _ptr(model["span126"]), 126, _ptr(model["e2_sg"]), 2300,
+            _ptr(WA), _ptr(WB), _ptr(model["lL48"]), _ptr(model["lM48"]), _ptr(model["lR48"]), _ptr(model["rl48"]), 48,
+            _ptr(xf), 570, _ptr(uw), _ptr(bA), _ptr(bB), _ptr(pA), _ptr(pB),
+        )
+        z3 = extract_z3_win(uw)
+        Un1 = np.ascontiguousarray(np.clip((uw - cb["e3_mu_u"]) / cb["e3_sd_u"], -4.5, 4.5), np.float32)
+        Um2 = Un1.reshape(B * 15, 80) @ cb["e3_P_win"]
+        u_n2 = np.ascontiguousarray((Um2 * Um2).sum(1), np.float32)
+        dot_3 = np.ascontiguousarray(Um2 @ model["C_win_416_T"], np.float32)
+        cs_3 = np.ascontiguousarray((Um2 / (np.sqrt(u_n2)[:, None] + 1e-5)) @ model["c_unit_T"], np.float32)
+        x3 = np.empty((B, 5966), np.float32)
+        lib1.pool_15win_dot_cpp(_ptr(Un1), _ptr(u_n2), _ptr(model["c_n2_1d"]), _ptr(dot_3), _ptr(cs_3), B, ct.c_float(float(np.asarray(cb["e3_g1"]).item())), ct.c_float(float(np.asarray(cb["e3_g2"]).item())), _ptr(model["sel_pair_arr"]), _ptr(x3))
+        e3 = x3 @ W3 + b3
+        C_dct = np.ascontiguousarray(np.matmul(model["F15"][None, :, :], Un1), np.float32)
+        x7 = np.empty((B, 11376), np.float32); lib1.extract_z2_dct_cross_cpp(_ptr(C_dct), B, _ptr(x7))
+        e7 = x7 @ W7 + b7
+        x6 = np.empty((B, 10000), np.float32)
+        lib1.extract_gkm8_and_10mer(_ptr(sb), _ptr(rb), B, L, _ptr(model["pext32"]), _ptr(model["span32"]), 32, _ptr(model["e6_sg8"]), int(np.asarray(cb["e6_kg8"]).item()), _ptr(model["e6_s10"]), int(np.asarray(cb["e6_k10"]).item()), _ptr(x6), 10000)
+        e6 = x6 @ W6 + b6
+        x9 = np.empty((B, 11232), np.float32)
+        lib1.extract_e9a_cpp(_ptr(sb), _ptr(rb), B, L, _ptr(model["m7_9a"]), _ptr(cb["e9_top7_slot"]), _ptr(model["tri_rep_cls"]), _ptr(x9))
+        z9a = x9[:, :352].copy(); e9a = x9 @ W9 + b9
+        Cn = np.clip((np.hstack([s1v2, pA, pB, e3, e6, e7, e9a, z1, xf, z3, z9a]).astype(np.float32) - cmu1) / csd1, -5.0, 5.0)
+
+        # --- 2. Engine K: Mega11-DualSummitMaxPool ---
+        Hk_lin = np.empty((B, 16), np.float32)
+        lib2.mk_eval_lin16_cpp(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["c3"]), _ptr(model["c4"]), _ptr(model["c5"]), _ptr(model["c6"]), _ptr(model["c7"]),
+            _ptr(model["c8"]), _ptr(model["c9"]), _ptr(model["c10"]), _ptr(model["c11"]),
+            _ptr(model["mk_m6"]), _ptr(model["mk_s6"]), _ptr(model["mk_m7"]), _ptr(model["mk_s7"]), _ptr(model["mk_m8"]), _ptr(model["mk_s8"]),
+            _ptr(model["mk_remap"]), _ptr(model["mk_fs"]), _ptr(model["mk_W16"]), _ptr(np.ascontiguousarray(ck["b16"], np.float32)), _ptr(Hk_lin),
+        )
+        Fk256 = np.empty((B, 256), np.float32)
+        E45, O45 = np.empty((B, 45, 48), np.float32), np.empty((B, 45, 32), np.float32)
+        E19, O19 = np.empty((B, 19, 64), np.float32), np.empty((B, 19, 40), np.float32)
+        lib2.extract_dual_29_69_cpp(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["c3"]), _ptr(model["c4"]), _ptr(model["c5"]), _ptr(model["c6"]), _ptr(model["c7"]),
+            _ptr(model["c8"]), _ptr(model["c9"]), _ptr(model["c10"]), _ptr(model["c11"]),
+            _ptr(model["mk_m6"]), _ptr(model["mk_s6"]), _ptr(model["mk_m7"]), _ptr(model["mk_s7"]), _ptr(model["mk_m8"]), _ptr(model["mk_s8"]),
+            _ptr(model["mk_remap"]), _ptr(model["mk_fs"]), _ptr(model["mk_W8"]),
+            _ptr(model["lL_256"]), _ptr(model["lM_256"]), _ptr(model["lR_256"]), _ptr(model["mu_pot_256"]), 256, _ptr(ck["P_pwm12"]),
+            _ptr(Fk256), _ptr(E45), _ptr(O45), _ptr(E19), _ptr(O19),
+        )
+        E45 = E45.astype(np.float16).astype(np.float32); O45 = O45.astype(np.float16).astype(np.float32)
+        E19 = E19.astype(np.float16).astype(np.float32); O19 = O19.astype(np.float16).astype(np.float32)
+        ew45 = np.ascontiguousarray(np.clip((E45 - ck["mu_e45"]) / ck["sd_e45"], -5., 5.).reshape(B * 45, 48) @ ck["Pe45"], np.float32)
+        ow45 = np.ascontiguousarray(np.clip(O45 / ck["sd_o45"], -5., 5.).reshape(B * 45, 32) @ ck["Po45"], np.float32)
+        wn45 = np.ascontiguousarray((ew45 ** 2).sum(1) + (ow45 ** 2).sum(1), np.float32)
+        fo45 = np.empty((B, 2 * 768), np.float32)
+        lib2.pool_oddwin_summit_cpp(_ptr(np.ascontiguousarray(ew45 @ model["C45_ET"])), _ptr(np.ascontiguousarray(ow45 @ model["C45_OT"])), _ptr(wn45), _ptr(model["c45_n2"]), B, 45, 768, ct.c_float(ck["g45"][0]), ct.c_float(ck["g45"][1]), 1, _ptr(fo45))
+        ew19 = np.ascontiguousarray(np.clip((E19 - ck["mu_e19"]) / ck["sd_e19"], -5., 5.).reshape(B * 19, 64) @ ck["Pe19"], np.float32)
+        ow19 = np.ascontiguousarray(np.clip(O19 / ck["sd_o19"], -5., 5.).reshape(B * 19, 40) @ ck["Po19"], np.float32)
+        wn19 = np.ascontiguousarray((ew19 ** 2).sum(1) + (ow19 ** 2).sum(1), np.float32)
+        fo19 = np.empty((B, 4 * 1792), np.float32)
+        lib2.pool_oddwin_summit_cpp(_ptr(np.ascontiguousarray(ew19 @ model["C19_ET"])), _ptr(np.ascontiguousarray(ow19 @ model["C19_OT"])), _ptr(wn19), _ptr(model["c19_n2"]), B, 19, 1792, ct.c_float(ck["g19"][0]), ct.c_float(ck["g19"][1]), 0, _ptr(fo19))
+        Hk_ln = ((Hk_lin - ck["hl_mu"]) / ck["hl_sd"]).astype(np.float32)
+        Fk_n = np.clip((Fk256 - ck["f_mu"]) / ck["f_sd"], -5., 5.).astype(np.float32)
+        Xk2 = np.ascontiguousarray(np.hstack([Hk_ln, Fk_n, fo45, fo19]), np.float32)
+        Zk_raw = ((Xk2[:, 16:] - ck["sb_mu"]) / ck["sb_sd"]) @ ck["Pz256"].astype(np.float32) + ck["bz256"]
+        Hk_raw = np.hstack([Hk_lin, Xk2 @ ck["Wk2_eff"].astype(np.float32) + ck["bk2_eff"]]).astype(np.float32)
+        K_H = np.clip((Hk_raw - ck["norm_H_mu"]) / ck["norm_H_sd"], -5., 5.)
+        K_F = np.clip((Fk_n - ck["norm_F_mu"]) / ck["norm_F_sd"], -5., 5.)
+        K_Z = np.clip((Zk_raw - ck["norm_Z_mu"]) / ck["norm_Z_sd"], -5., 5.)
+
+        # --- 3. Engine J: Helical32-SummitMaxPool ---
+        Hj_lin = np.empty((B, 16), np.float32)
+        lib2.hj_eval_lin16_cpp(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["c4"]), _ptr(model["c5"]), _ptr(model["c6"]), _ptr(model["c7"]),
+            _ptr(model["c8"]), _ptr(model["c9"]), _ptr(model["c10"]),
+            _ptr(model["hj_m6s"]), _ptr(model["hj_s6s"]), _ptr(model["hj_m6a"]), _ptr(model["hj_s6a"]),
+            _ptr(model["hj_m7s"]), _ptr(model["hj_s7s"]), _ptr(model["hj_m7a"]), _ptr(model["hj_s7a"]),
+            _ptr(model["hj_m8s"]), _ptr(model["hj_s8s"]), _ptr(model["hj_m8a"]), _ptr(model["hj_s8a"]),
+            _ptr(model["hj_remap"]), _ptr(model["hj_fs"]), _ptr(model["hj_W16"]), _ptr(np.ascontiguousarray(cj["b16"], np.float32)), _ptr(Hj_lin),
+        )
+        Fj256 = np.empty((B, 256), np.float32)
+        E26, O26 = np.empty((B, 26, 64), np.float32), np.empty((B, 26, 40), np.float32)
+        lib2.extract_26x49_helical_cpp(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["c4"]), _ptr(model["c5"]), _ptr(model["c6"]), _ptr(model["c7"]),
+            _ptr(model["c8"]), _ptr(model["c9"]), _ptr(model["c10"]),
+            _ptr(model["hj_m6s"]), _ptr(model["hj_s6s"]), _ptr(model["hj_m6a"]), _ptr(model["hj_s6a"]),
+            _ptr(model["hj_m7s"]), _ptr(model["hj_s7s"]), _ptr(model["hj_m7a"]), _ptr(model["hj_s7a"]),
+            _ptr(model["hj_m8s"]), _ptr(model["hj_s8s"]), _ptr(model["hj_m8a"]), _ptr(model["hj_s8a"]),
+            _ptr(model["hj_remap"]), _ptr(model["hj_fs"]), _ptr(model["hj_W8"]),
+            _ptr(model["lL_256"]), _ptr(model["lM_256"]), _ptr(model["lR_256"]), _ptr(model["mu_pot_256"]), 256, _ptr(cj["P_pwm12"]),
+            _ptr(Fj256), _ptr(E26), _ptr(O26),
+        )
+        E26 = E26.astype(np.float16).astype(np.float32); O26 = O26.astype(np.float16).astype(np.float32)
+        mue_j, sde_j = cj["mu_e"], cj["sd_e"]
+        en_j = np.ascontiguousarray(
+            ((E26[:, :, 8] - mue_j[0, 0, 8]) / sde_j[0, 0, 8]) + ((E26[:, :, 9] - mue_j[0, 0, 9]) / sde_j[0, 0, 9])
+            + 0.5 * ((E26[:, :, 24] - mue_j[0, 0, 24]) / sde_j[0, 0, 24]) + 0.5 * ((E26[:, :, 25] - mue_j[0, 0, 25]) / sde_j[0, 0, 25]),
+            np.float32,
+        )
+        ew26 = np.ascontiguousarray(np.clip((E26 - mue_j) / sde_j, -5., 5.).reshape(B * 26, 64) @ cj["Pe52"], np.float32)
+        ow26 = np.ascontiguousarray(np.clip(O26 / cj["sd_o"], -5., 5.).reshape(B * 26, 40) @ cj["Po32"], np.float32)
+        wn26 = np.ascontiguousarray((ew26 ** 2).sum(1) + (ow26 ** 2).sum(1), np.float32)
+        fj2, zp_j = np.empty((B, 4 * 2176), np.float32), np.empty((B, 52), np.float32)
+        lib2.pool_26x49_summit_cpp(
+            _ptr(ew26), _ptr(en_j), _ptr(np.ascontiguousarray(ew26 @ model["C2j_ET"])), _ptr(np.ascontiguousarray(ow26 @ model["C2j_OT"])),
+            _ptr(wn26), _ptr(model["c2j_n2"]), B, 52, 2176, ct.c_float(cj["g2"][0]), ct.c_float(cj["g2"][1]), _ptr(fj2), _ptr(zp_j),
+        )
+        Hj_ln = ((Hj_lin - cj["hl_mu"]) / cj["hl_sd"]).astype(np.float32)
+        Fj_n = np.clip((Fj256 - cj["f_mu"]) / cj["f_sd"], -5., 5.).astype(np.float32)
+        Xj2 = np.ascontiguousarray(np.hstack([Hj_ln, Fj_n, fj2]), np.float32)
+        Zj_raw = np.hstack([(Xj2[:, 16:] - cj["sb_mu"]) / cj["sb_sd"], zp_j]) @ cj["Pz256"].astype(np.float32) + cj["bz256"]
+        Hj_raw = np.hstack([Hj_lin, Xj2 @ cj["Wj2_eff"].astype(np.float32) + cj["bj2_eff"]]).astype(np.float32)
+        J_H = np.clip((Hj_raw - cj["norm_H_mu"]) / cj["norm_H_sd"], -5., 5.)
+        J_F = np.clip((Fj_n - cj["norm_F_mu"]) / cj["norm_F_sd"], -5., 5.)
+        J_Z = np.clip((Zj_raw - cj["norm_Z_mu"]) / cj["norm_Z_sd"], -5., 5.)
+
+        # --- 4. Engine F: MegaGKM-DeconvField ---
+        Hf_lin = np.empty((B, 16), np.float32)
+        lib2.mg_eval_lin16_cpp(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["c3"]), _ptr(model["c4"]), _ptr(model["c5"]), _ptr(model["c6"]), _ptr(model["c7"]),
+            _ptr(model["c8"]), _ptr(model["c9"]), _ptr(model["c10"]), _ptr(model["c11"]),
+            _ptr(model["mg_p6"]), _ptr(model["mg_s6"]), _ptr(model["mg_p7"]), _ptr(model["mg_s7"]), _ptr(model["mg_p8"]), _ptr(model["mg_s8"]),
+            _ptr(model["mg_remap"]), _ptr(model["mg_fs"]), _ptr(model["mg_W16"]), _ptr(np.ascontiguousarray(cf["b16"], np.float32)), _ptr(Hf_lin),
+        )
+        Xfld, S15f = np.empty((B, 520), np.float32), np.empty((B, 15, 24), np.float32)
+        lib2.extract_deconv_field_cpp(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["c3"]), _ptr(model["c4"]), _ptr(model["c5"]), _ptr(model["c6"]), _ptr(model["c7"]),
+            _ptr(model["c8"]), _ptr(model["c9"]), _ptr(model["c10"]), _ptr(model["c11"]),
+            _ptr(model["mg_p6"]), _ptr(model["mg_s6"]), _ptr(model["mg_p7"]), _ptr(model["mg_s7"]), _ptr(model["mg_p8"]), _ptr(model["mg_s8"]),
+            _ptr(model["mg_remap"]), _ptr(model["mg_fs"]), _ptr(model["mg_W8"]), _ptr(Xfld), _ptr(S15f),
+        )
+        Ff_n = np.clip((Xfld - cf["mu_f"]) / cf["sd_f"], -5., 5.).astype(np.float32)
+        Sf_n = np.clip((S15f - cf["mu_s"]) / cf["sd_s"], -5., 5.).astype(np.float32)
+        Ef15 = np.concatenate([(Sf_n[:, :7, :] + Sf_n[:, 14:7:-1, :]) * s2, Sf_n[:, 7:8, :]], axis=1).reshape(B, 192)
+        Of15 = np.ascontiguousarray(((Sf_n[:, 14:7:-1, :] - Sf_n[:, :7, :]) * s2).reshape(B, 168), np.float32)
+        Ef_full = np.ascontiguousarray(np.hstack([Ef15, Ff_n @ cf["P_f72"]]), np.float32)
+        xnf2 = np.ascontiguousarray((Ef_full ** 2).sum(1) + (Of15 ** 2).sum(1), np.float32)
+        xkf = np.empty((B, 6144), np.float32)
+        gf = cf["g_params"]
+        lib2.eval_z2_dense_krr_cpp(_ptr(np.ascontiguousarray(Ef_full @ model["Cf2_ET"])), _ptr(np.ascontiguousarray(Of15 @ model["Cf2_OT"])), _ptr(xnf2), _ptr(model["cf2_n2"]), B, 6144, ct.c_float(gf[0]), ct.c_float(gf[1]), ct.c_float(gf[2]), _ptr(xkf))
+        Hf_ln = ((Hf_lin - cf["H_l_mu"]) / cf["H_l_sd"]).astype(np.float32)
+        Hf_raw = np.hstack([Hf_lin, np.hstack([Hf_ln, Ff_n, xkf]) @ cf["Wf2_eff"].astype(np.float32) + cf["bf2_eff"]]).astype(np.float32)
+        Zf_raw = np.hstack([Ff_n, Ef15]).astype(np.float32)
+        F_H = np.clip((Hf_raw - cf["norm_H_mu"]) / cf["norm_H_sd"], -5., 5.)
+        F_Z = np.clip((Zf_raw - cf["norm_Z_mu"]) / cf["norm_Z_sd"], -5., 5.)
+
+        # --- 5. Engine B: Biophy-CKN ---
+        U29, Fkmd = np.empty((B, 29, 320), np.float32), np.empty((B, 720), np.float32)
+        bt = model["bp_tabs"]
+        lib2.extract_u29_and_kmd_cpp(
+            _ptr(sb), _ptr(rb), B, L, _ptr(model["bp_lL"]), _ptr(model["bp_lM"]), _ptr(model["bp_lR"]), _ptr(model["bp_rl"]), len(model["bp_rl"]),
+            _ptr(bt[6]), _ptr(bt[7]), _ptr(bt[8]), _ptr(bt[9]), _ptr(bt[10]), _ptr(bt[11]),
+            _ptr(U29), _ptr(Fkmd),
+        )
+        Un_b = np.ascontiguousarray(np.clip((U29 - cbp["mu_u"]) / cbp["sd_u"], -5., 5.), np.float32)
+        fkn_b = np.ascontiguousarray(np.clip((Fkmd - cbp["fk_mu"]) / cbp["fk_sd"], -5., 5.), np.float32)
+        Um_b = np.ascontiguousarray(Un_b @ cbp["P_u96"], np.float32)
+        Em_b, Om_b, nm_b = np.empty((B * 15, 288), np.float32), np.empty((B * 15, 192), np.float32), np.empty(B * 15, np.float32)
+        lib2.build_eo_patches5_29to15_cpp(_ptr(Um_b), B, 96, _ptr(Em_b), _ptr(Om_b), _ptr(nm_b))
+        S15_b = np.empty((B, 15, 768), np.float32)
+        lib2.eval_dual_ckn_cpp(_ptr(np.ascontiguousarray(Em_b @ model["Cm_ET"])), _ptr(np.ascontiguousarray(Om_b @ model["Cm_OT"])), _ptr(nm_b), B * 15, 768, ct.c_float(3.2), ct.c_float(6.2), _ptr(S15_b))
+        ro29, ro15 = np.empty((B, 6 * 320), np.float32), np.empty((B, 6 * 768), np.float32)
+        lib2.readout_palindrome_map_cpp(_ptr(Un_b), B, 29, 320, 3, _ptr(ro29))
+        lib2.readout_palindrome_map_cpp(_ptr(S15_b), B, 15, 768, 3, _ptr(ro15))
+        X_ro = np.hstack([fkn_b, ro29, ro15])
+        S15_cb = np.concatenate([((S15_b - cbp["mu15"]) @ cbp["P15_c"]).astype(np.float32), ((_v2_pool_fe15(Un_b) - cbp["mu_fe15"]) @ cbp["P_fe24"]).astype(np.float32)], axis=2)
+        E15_b = np.concatenate([(S15_cb[:, :7, :] + S15_cb[:, 14:7:-1, :]) * s2, S15_cb[:, 7:8, :]], axis=1).reshape(B, 8 * 88)
+        O4_b = np.ascontiguousarray(((S15_cb[:, 14:7:-1, :] - S15_cb[:, :7, :]) * s2).reshape(B, 7 * 88), np.float32)
+        E4_b = np.ascontiguousarray(np.hstack([E15_b, fkn_b @ cbp["P_fk96"]]), np.float32)
+        xnb2 = np.ascontiguousarray((E4_b ** 2).sum(1) + (O4_b ** 2).sum(1), np.float32)
+        X_k4 = np.empty((B, 8192), np.float32)
+        gb = cbp["g_params"]
+        lib2.eval_z2_dense_krr_cpp(_ptr(np.ascontiguousarray(E4_b @ model["C4b_ET"])), _ptr(np.ascontiguousarray(O4_b @ model["C4b_OT"])), _ptr(xnb2), _ptr(model["c4b_n2"]), B, 8192, ct.c_float(gb[0]), ct.c_float(gb[1]), ct.c_float(gb[2]), _ptr(X_k4))
+        Hb_raw = np.hstack([X_ro @ cbp["W1_eff"].astype(np.float32) + cbp["b1_eff"], X_k4 @ cbp["W2_eff"].astype(np.float32) + cbp["b2_eff"]]).astype(np.float32)
+        Zb_raw = np.hstack([ro29[:, :320], E4_b[:, :256] @ cbp["Az_e4"].astype(np.float32) + cbp["bz_e4"]]).astype(np.float32)
+        B_H = np.clip((Hb_raw - cbp["norm_H_mu"]) / cbp["norm_H_sd"], -5., 5.)
+        B_F = np.clip((Fkmd - cbp["norm_F_mu"]) / cbp["norm_F_sd"], -5., 5.)
+        B_Z = np.clip((Zb_raw - cbp["norm_Z_mu"]) / cbp["norm_Z_sd"], -5., 5.)
+
+        # --- 6. Engine G: PWMPairs-Wide-Stereo ---
+        Hg_lin = np.empty((B, 16), np.float32)
+        S15g = np.empty((B, 15, 20), np.float32)
+        lib2.pw_eval_lin16_and_s15_cpp(
+            _ptr(sb), _ptr(rb), B, L,
+            _ptr(model["lL_256"]), _ptr(model["lM_256"]), _ptr(model["lR_256"]), _ptr(model["mu_pot_256"]), 256,
+            _ptr(model["pw_remap"]), _ptr(model["pw_fs"]), int(np.asarray(cg["V_raw"]).item()),
+            _ptr(model["pw_W16"]), _ptr(np.ascontiguousarray(cg["b16"], np.float32)), _ptr(Hg_lin), _ptr(S15g),
+        )
+        Sg_n = np.clip((S15g - cg["mu_s"]) / cg["sd_s"], -5.0, 5.0).astype(np.float32)
+        Hg_ln = ((Hg_lin - cg["H_mu"]) / cg["H_sd"]).astype(np.float32)
+        Eg15 = np.concatenate([(Sg_n[:, :7, :] + Sg_n[:, 14:7:-1, :]) * s2, Sg_n[:, 7:8, :]], axis=1).reshape(B, 160)
+        Og15 = np.ascontiguousarray(((Sg_n[:, 14:7:-1, :] - Sg_n[:, :7, :]) * s2).reshape(B, 140), np.float32)
+        Eg_full = np.ascontiguousarray(np.hstack([Hg_ln * 1.4, Eg15]), np.float32)
+        xng2 = np.ascontiguousarray((Eg_full ** 2).sum(1) + (Og15 ** 2).sum(1), np.float32)
+        xkg = np.empty((B, 4096), np.float32)
+        gg = cg["g_params"]
+        lib2.eval_z2_dense_krr_cpp(_ptr(np.ascontiguousarray(Eg_full @ model["Cg2_ET"])), _ptr(np.ascontiguousarray(Og15 @ model["Cg2_OT"])), _ptr(xng2), _ptr(model["cg2_n2"]), B, 4096, ct.c_float(gg[0]), ct.c_float(gg[1]), ct.c_float(gg[2]), _ptr(xkg))
+        Hg_raw = np.hstack([Hg_lin, np.hstack([Hg_ln, Eg_full, xkg]) @ cg["Wg2_eff"].astype(np.float32) + cg["bg2_eff"]]).astype(np.float32)
+        G_H = np.clip((Hg_raw - cg["norm_H_mu"]) / cg["norm_H_sd"], -5., 5.)
+        G_Z = np.clip((Eg_full - cg["norm_Z_mu"]) / cg["norm_Z_sd"], -5., 5.)
+
+        # --- 7. Stage 4+5 Core6 Multi-View RKHS + Pairwise Epistasis + Simplex + Veto ---
+        Mb = np.ascontiguousarray(np.hstack([
+            Cn[:, :104], K_H, J_H, F_H, B_H, G_H,
+            K_F, K_Z, J_F, J_Z, F_Z, B_F, B_Z, G_Z, Cn[:, 104:],
+        ]), np.float32)
+
+        ones_b = np.ones((B, 1), np.float32)
+        p_anch = np.hstack([Mb[:, :H_lim], ones_b]) @ cs4["Wa_anch"]
+
+        sd, sh = p_anch[:, 0], p_anch[:, 1]
+        cols_m1 = [p_anch, (sd - sh)[:, None], Mb[:, lin_m1_idx]]
+        f0 = np.float32(0.0)
+        for k_v in knots19:
+            cols_m1 += [np.maximum(f0, sd - k_v)[:, None], np.maximum(f0, sh - k_v)[:, None], np.maximum(f0, k_v - sd)[:, None], np.maximum(f0, k_v - sh)[:, None]]
+        gd = (1. / (1. + np.exp(-np.clip(1.6 * (sd - 0.25), -12., 12.)))).astype(np.float32)
+        gh = (1. / (1. + np.exp(-np.clip(1.6 * (sh - 0.20), -12., 12.)))).astype(np.float32)
+        gc = Mb[:, gate_idx]
+        cols_m1 += [gd[:, None] * gc, gh[:, None] * gc]
+        E_ep = np.ascontiguousarray(Mb[:, ep_idx], np.float32)
+        pr_ep = np.empty((B, P_pairs), np.float32)
+        lib2.build_upper_pairs_cpp(_ptr(E_ep), B, M_ep, _ptr(pr_ep))
+        cols_m1.append(pr_ep)
+        p_m1 = np.hstack(cols_m1) @ W_m1_eff + b_m1_eff
+
+        p_m2 = eval_s4_krr(Mb, Mb[:, lin_m2_idx], model["s4_m2"])
+        p_m3d = eval_s4_krr(Mb, Mb[:, :H_lim], model["s4_m3d"])
+        p_m3h = eval_s4_krr(Mb, Mb[:, :H_lim], model["s4_m3h"])
+        p_prior4 = (0.45 * p_m1 + 0.15 * p_m2 + 0.20 * p_m3d + 0.20 * p_m3h).astype(np.float32)
+        p_m5 = p_prior4 + eval_s4_krr(Mb, Mb[:, :H_lim], model["s4_m5"])
+
+        Ws = cs4["W_simplex"]
+        p_base = np.column_stack([
+            np.column_stack([p_anch[:, 0], p_m1[:, 0], p_m2[:, 0], p_m3d[:, 0], p_m3h[:, 0], p_m5[:, 0], ones_b[:, 0]]) @ Ws[:, 0],
+            np.column_stack([p_anch[:, 1], p_m1[:, 1], p_m2[:, 1], p_m3d[:, 1], p_m3h[:, 1], p_m5[:, 1], ones_b[:, 0]]) @ Ws[:, 1],
+        ]).astype(np.float32)
+
+        Z9a = Cn[:, 104 + 872 + 570 + 320:]
+        Xv = np.clip((_build_veto_features(p_base, Z9a, e9a) - cs4["mv_v"]) / cs4["sv_v"], np.float32(-4.5), np.float32(4.5))
+        pred_out[a:e] = p_base + (Xv @ cs4["W_veto"] + cs4["b_veto"])
+
+    return pred_out
+
+
+def predict_both(model, seq_u8, rc_u8, precomputed_param=None):
+    if model.get("version") != "v2":
+        return predict_both_v1(model, seq_u8, rc_u8, precomputed_param=precomputed_param)
+
+    seq_u8 = np.ascontiguousarray(seq_u8, np.uint8)
+    rc_u8 = np.ascontiguousarray(rc_u8, np.uint8)
+    pred_param = predict_parametric(model, seq_u8, rc_u8) if precomputed_param is None else precomputed_param
+    N = len(seq_u8)
+    hom_q = np.zeros((N, 36), dtype=np.float32)
+    model["lib_v2"].hom_wide_query_cpp(model["hom_handle"].handle, _ptr(seq_u8), _ptr(rc_u8), N, _ptr(hom_q))
+    ch = model["ch"]
+    Xm = np.clip((_v2_build_hom36_meta(pred_param, hom_q) - ch["mm_h"]) / ch["sm_h"], np.float32(-6.0), np.float32(6.0))
+    pred_full = (pred_param + (Xm @ ch["W_hom"] + ch["b_hom"])).astype(np.float32)
+    return pred_param, pred_full
+
+from scipy.linalg import blas as _v2_blas
+
+
+def _v2_spherical_kmeans(X, K, n_iter=8, seed=42):
+    rng = np.random.default_rng(seed)
+    norms = np.linalg.norm(X, axis=1)
+    valid = norms > 1e-5
+    Xv, nv = X[valid], norms[valid]
+    Xu = (Xv / nv[:, None]).astype(np.float32)
+    M, D = Xu.shape
+    if M > 48000:
+        w = (nv ** 1.5).astype(np.float64); w /= w.sum()
+        Xu = np.ascontiguousarray(Xu[rng.choice(M, size=48000, replace=False, p=w)], np.float32)
+        M = len(Xu)
+    Kc = min(96, K)
+    coarse = np.empty((Kc, D), dtype=np.float32)
+    coarse[0] = Xu[rng.integers(M)]
+    d2 = np.maximum(np.float32(0.0), np.float32(2.0) - np.float32(2.0) * (Xu @ coarse[0]))
+    for k in range(1, Kc):
+        p = d2.astype(np.float64); p /= (p.sum() + 1e-12)
+        coarse[k] = Xu[rng.choice(M, p=p)]
+        d2 = np.minimum(d2, np.maximum(np.float32(0.0), np.float32(2.0) - np.float32(2.0) * (Xu @ coarse[k])))
+    sim_c = Xu @ coarse.T
+    ac = np.argmax(sim_c, axis=1)
+    max_s = sim_c[np.arange(M), ac]
+    cnt_c = np.maximum(np.bincount(ac, minlength=Kc), 1)
+    wp = ((cnt_c[ac] ** (-0.40)) * (1.0 + np.sqrt(np.maximum(0.0, 1.0 - max_s)))).astype(np.float64)
+    wp /= wp.sum()
+    cents = Xu[rng.choice(M, size=K, replace=False, p=wp)].copy()
+    assign = np.empty(M, dtype=np.int32)
+    for _ in range(n_iter):
+        cT = np.ascontiguousarray(cents.T, np.float32)
+        for a0 in range(0, M, 12000):
+            e0 = min(a0 + 12000, M)
+            assign[a0:e0] = np.argmax(Xu[a0:e0] @ cT, axis=1)
+        order = np.argsort(assign, kind="mergesort")
+        uniq, starts, counts = np.unique(assign[order], return_index=True, return_counts=True)
+        ok = counts >= 2
+        if np.any(ok):
+            sums = np.add.reduceat(Xu[order], starts, axis=0)[ok]
+            cents[uniq[ok]] = (sums / (np.linalg.norm(sums, axis=1, keepdims=True) + 1e-8)).astype(np.float32)
+    return np.ascontiguousarray(cents, np.float32)
+
+
+def _v2_euclidean_kmeans(X, K, n_iter=8, seed=42):
+    rng = np.random.default_rng(seed)
+    X = np.ascontiguousarray(X, np.float32)
+    M, D = X.shape
+    if M > 48000:
+        nm = np.linalg.norm(X, axis=1).astype(np.float64)
+        w = nm + 0.5 * np.median(nm); w /= w.sum()
+        X = np.ascontiguousarray(X[rng.choice(M, size=48000, replace=False, p=w)], np.float32)
+        M = len(X)
+    sn2 = (X * X).sum(1, keepdims=True)
+    Kc = 128
+    coarse = np.empty((Kc, D), np.float32)
+    coarse[0] = X[rng.integers(M)]
+    d2 = np.maximum(np.float32(0.0), sn2[:, 0] + np.dot(coarse[0], coarse[0]) - np.float32(2.0) * (X @ coarse[0]))
+    for k in range(1, Kc):
+        p = d2.astype(np.float64); p /= (p.sum() + 1e-12)
+        coarse[k] = X[rng.choice(M, p=p)]
+        d2 = np.minimum(d2, np.maximum(np.float32(0.0), sn2[:, 0] + np.dot(coarse[k], coarse[k]) - np.float32(2.0) * (X @ coarse[k])))
+    dc = np.maximum(np.float32(0.0), sn2 + (coarse * coarse).sum(1)[None, :] - np.float32(2.0) * (X @ coarse.T))
+    ac = np.argmin(dc, axis=1)
+    mdc = dc[np.arange(M), ac]
+    cnt = np.maximum(np.bincount(ac, minlength=Kc), 1)
+    wp = ((cnt[ac] ** (-0.35)) * (1.0 + np.sqrt(mdc / (np.median(mdc) + 1e-6)))).astype(np.float64)
+    wp /= wp.sum()
+    cents = X[rng.choice(M, size=K, replace=False, p=wp)].copy()
+    assign = np.empty(M, np.int32)
+    for _ in range(n_iter):
+        cn2 = (cents * cents).sum(1)[None, :]
+        cT = np.ascontiguousarray(cents.T, np.float32)
+        for a0 in range(0, M, 12000):
+            e0 = min(a0 + 12000, M)
+            assign[a0:e0] = np.argmin(sn2[a0:e0] + cn2 - np.float32(2.0) * (X[a0:e0] @ cT), axis=1)
+        order = np.argsort(assign, kind="mergesort")
+        uniq, starts, counts = np.unique(assign[order], return_index=True, return_counts=True)
+        ok = counts >= 3
+        if np.any(ok):
+            sums = np.add.reduceat(X[order], starts, axis=0)[ok]
+            cents[uniq[ok]] = (sums / counts[ok, None]).astype(np.float32)
+    return np.ascontiguousarray(cents, np.float32)
+
+
+def _v2_solve_gram_multi(G_up, H, sx, sy, nr, lams, pen, eps_var=0.015):
+    D_loc = G_up.shape[0]
+    mu = (sx / float(nr)).astype(np.float64)
+    my = (sy / float(nr)).astype(np.float64)
+    Hc = H - np.outer(mu, sy)
+    di = np.arange(D_loc)
+    vr = np.maximum((G_up[di, di].astype(np.float64) - float(nr) * (mu * mu)) / float(nr), 0.0)
+    isd = (1.0 / np.sqrt(vr + eps_var)).astype(np.float32)
+    Hn = (Hc * isd[:, None].astype(np.float64)).astype(np.float32)
+    mu32, pen32 = mu.astype(np.float32), pen.astype(np.float32)
+    work = np.empty((D_loc, D_loc), dtype=np.float32, order="F")
+    out = {}
+    for l in lams:
+        np.copyto(work, G_up)
+        for a0 in range(0, D_loc, 2048):
+            e0 = min(a0 + 2048, D_loc)
+            work[a0:e0, :] -= np.float32(nr) * np.outer(mu32[a0:e0], mu32)
+            work[a0:e0, :] *= isd[a0:e0, None]
+            work[a0:e0, :] *= isd[None, :]
+        work[di, di] = np.maximum(work[di, di].copy(), np.float32(0.0)) + np.float32(l) * pen32
+        Wn = solve(work, Hn.copy(order="F"), assume_a="pos", lower=False, overwrite_a=True, overwrite_b=True, check_finite=False)
+        Wr = (Wn.astype(np.float64) * isd[:, None].astype(np.float64)).astype(np.float32)
+        out[l] = (Wr, (my - mu @ Wr.astype(np.float64)).astype(np.float32))
+    del work
+    return out
+
+
+def _v2_fast_top_eigh(Cov_f64, k_top, seed=2026):
+    D = Cov_f64.shape[0]
+    if D <= 600 or k_top + 64 >= D:
+        ew, ev = np.linalg.eigh(Cov_f64)
+        idx = np.argsort(-ew)[:k_top]
+        return ew[idx], ev[:, idx]
+    C32 = np.ascontiguousarray(Cov_f64, dtype=np.float32)
+    q = min(D, k_top + 48)
+    Q = np.random.default_rng(seed).standard_normal((D, q), dtype=np.float32)
+    Q, _ = np.linalg.qr(Q)
+    for _ in range(4):
+        Q, _ = np.linalg.qr(C32 @ Q)
+    Qd = Q.astype(np.float64)
+    B = 0.5 * (Qd.T @ (Cov_f64 @ Qd))
+    B = B + B.T
+    ew_b, ev_b = np.linalg.eigh(B)
+    idx = np.argsort(-ew_b)[:k_top]
+    return ew_b[idx], Qd @ ev_b[:, idx]
+
+
+def _v2_solve_nn_simplex_ridge(G, rhs, lam, eye_m, w_prior):
+    K = len(rhs)
+    active = list(range(K))
+    w_full = np.zeros(K, dtype=np.float64)
+    for _ in range(K):
+        ia = np.array(active, dtype=np.int32)
+        Ga = G[np.ix_(ia, ia)] + lam * eye_m[np.ix_(ia, ia)]
+        ra = rhs[ia] + lam * (eye_m[np.ix_(ia, ia)] @ w_prior[ia])
+        wa = solve(Ga, ra, assume_a="pos")
+        w_full.fill(0.0); w_full[ia] = wa
+        neg = [j for j in active if j < K - 1 and w_full[j] < -1e-9]
+        if not neg:
+            w_full[:K - 1] = np.maximum(0.0, w_full[:K - 1])
+            return w_full
+        active.remove(min(neg, key=lambda j: w_full[j]))
+    return w_full
+
+
+def _v2_solve_pcg_multi_lam(lib, indptr, indices, data_u16, active_rows, D_act, Y8_full, base_pen, lams_sorted_desc):
+    N_rows = len(active_rows)
+    mu_y = Y8_full[active_rows].mean(0, keepdims=True).astype(np.float32)
+    Y_cent = np.ascontiguousarray(Y8_full - mu_y, np.float32)
+    diag_c = np.zeros(D_act, dtype=np.float32)
+    mu_x = np.zeros(D_act, dtype=np.float32)
+    B_rhs = np.zeros((D_act, 8), dtype=np.float32)
+    lib.compute_diag_mean_and_rhs8_cpp(_ptr(indptr), _ptr(indices), _ptr(data_u16), _ptr(active_rows), N_rows, D_act, _ptr(Y_cent), _ptr(diag_c), _ptr(mu_x), _ptr(B_rhs))
+    U8_buf = np.empty((N_rows, 8), dtype=np.float32)
+    AP = np.empty((D_act, 8), dtype=np.float32)
+    W_prev = None
+    results = {}
+    for lam_scalar in lams_sorted_desc:
+        lam_vec = np.ascontiguousarray(np.float32(lam_scalar) * base_pen, np.float32)
+        inv_M = (1.0 / np.maximum(diag_c + lam_vec, 1e-4)).astype(np.float32)[:, None]
+        if W_prev is None:
+            W = np.zeros((D_act, 8), dtype=np.float32)
+            R = B_rhs.copy()
+            n_it = 13
+        else:
+            W = W_prev.copy()
+            lib.csr_ata8_centered_cpp(_ptr(indptr), _ptr(indices), _ptr(data_u16), _ptr(active_rows), N_rows, D_act, _ptr(mu_x), _ptr(W), _ptr(lam_vec), _ptr(U8_buf), _ptr(AP))
+            R = B_rhs - AP
+            n_it = 10
+        Z = R * inv_M
+        P = Z.copy()
+        rz = (R * Z).sum(0, dtype=np.float64)
+        for _ in range(n_it):
+            lib.csr_ata8_centered_cpp(_ptr(indptr), _ptr(indices), _ptr(data_u16), _ptr(active_rows), N_rows, D_act, _ptr(mu_x), _ptr(P), _ptr(lam_vec), _ptr(U8_buf), _ptr(AP))
+            pAp = np.maximum((P * AP).sum(0, dtype=np.float64), 1e-18)
+            alpha = (rz / pAp).astype(np.float32)[None, :]
+            W += alpha * P
+            R -= alpha * AP
+            Z = R * inv_M
+            rz_new = (R * Z).sum(0, dtype=np.float64)
+            P = Z + (rz_new / np.maximum(rz, 1e-18)).astype(np.float32)[None, :] * P
+            rz = rz_new
+        W_prev = W
+        bias = (mu_y[0].astype(np.float64) - (mu_x.astype(np.float64) @ W.astype(np.float64))).astype(np.float32)
+        results[lam_scalar] = (W.copy(), bias)
+    return results
+
+
+def _v2_kronecker_diffuse(arr, k, alpha):
+    if alpha <= 0.0:
+        return arr.copy()
+    orig_shape = arr.shape
+    C = 1 if arr.ndim == 1 else arr.shape[1]
+    T = arr.astype(np.float32, copy=True).reshape((4,) * k + (C,))
+    oma, a32 = np.float32(1.0 - alpha), np.float32(alpha)
+    for ax in range(k):
+        T = oma * T + a32 * T.sum(axis=ax, keepdims=True)
+    return np.ascontiguousarray(T.reshape(orig_shape), dtype=np.float32)
+
+
+def _v2_build_eb_diffused_tables(cnt_dict, sum_dict, y_std8):
+    cfg = [(6, 35.0, 0.06, 0.12), (7, 24.0, 0.10, 0.18), (8, 16.0, 0.15, 0.25), (9, 10.0, 0.20, 0.35), (10, 7.0, 0.24, 0.45), (11, 5.0, 0.27, 0.55)]
+    tabs = {}
+    for k, prior, alpha, blend_diff in cfg:
+        cnt = cnt_dict[k].astype(np.float32)
+        sm = sum_dict[k].astype(np.float32)
+        eb_exact = sm / ((cnt + prior)[:, None] * y_std8[None, :])
+        z_mag = np.abs(sm) / (np.sqrt(cnt + prior)[:, None] * y_std8[None, :])
+        eb_gated = eb_exact * np.clip((z_mag - (0.75 if k >= 9 else 0.35)) / 1.25, 0.0, 1.0)
+        c_diff = _v2_kronecker_diffuse(cnt[:, None], k, alpha)[:, 0]
+        s_diff = _v2_kronecker_diffuse(sm, k, alpha)
+        eb_diff = s_diff / ((c_diff + prior * (1.8 ** k * 0.05 + 1.0))[:, None] * y_std8[None, :])
+        w_ex = cnt / (cnt + prior * 1.5)
+        tab = ((1.0 - blend_diff) * w_ex[:, None] * eb_gated + (blend_diff + (1.0 - blend_diff) * (1.0 - w_ex[:, None])) * eb_diff).astype(np.float32)
+        c_idx = np.arange(4 ** k, dtype=np.uint32)
+        rc_idx = np.zeros(4 ** k, dtype=np.uint32)
+        tmp = c_idx.copy()
+        for _ in range(k):
+            rc_idx = (rc_idx << np.uint32(2)) | (np.uint32(3) - (tmp & np.uint32(3)))
+            tmp >>= np.uint32(2)
+        tabs[k] = np.ascontiguousarray(0.5 * (tab + tab[rc_idx]), dtype=np.float32)
+    return tabs
+
+
+def _v2_discover_wide_256_trinuc_pwms(lib2, seq_u8, rc_u8, y_trn, M_total=256):
+    N, L = seq_u8.shape
+    d, h = y_trn[:, 0].astype(np.float32), y_trn[:, 1].astype(np.float32)
+    targets = np.column_stack([d, h, np.maximum(0.0, d - 1.1), np.maximum(0.0, h - 1.1), np.maximum(0.0, d - 2.3), np.maximum(0.0, h - 2.3), np.minimum(0.0, d + 0.7), np.minimum(0.0, h + 0.7)])
+    tc = (targets - targets.mean(0, keepdims=True)).astype(np.float64)
+    t_std = tc.std(0) + 1e-8
+    cnt7, sum7 = np.zeros(16384, np.float64), np.zeros((8, 16384), np.float64)
+    cntg, sumg = np.zeros(12288, np.float64), np.zeros((8, 12288), np.float64)
+    for s0 in range(0, N, 32768):
+        e0 = min(s0 + 32768, N); t_ch = tc[s0:e0]
+        for arr in (seq_u8[s0:e0, 10:239], rc_u8[s0:e0, 10:239]):
+            v = (arr <= 3); a32 = arr.astype(np.int32)
+            ok7 = v[:, :-6] & v[:, 1:-5] & v[:, 2:-4] & v[:, 3:-3] & v[:, 4:-2] & v[:, 5:-1] & v[:, 6:]
+            c7 = (a32[:, :-6]<<12)|(a32[:, 1:-5]<<10)|(a32[:, 2:-4]<<8)|(a32[:, 3:-3]<<6)|(a32[:, 4:-2]<<4)|(a32[:, 5:-1]<<2)|a32[:, 6:]
+            fk7 = c7[ok7]; cnt7 += np.bincount(fk7, minlength=16384)
+            for ch in range(8):
+                sum7[ch] += np.bincount(fk7, weights=np.broadcast_to(t_ch[:, ch:ch+1], c7.shape)[ok7], minlength=16384)
+            for gi in range(3):
+                if gi == 0:
+                    ok = v[:, :-7]&v[:, 1:-6]&v[:, 2:-5]&v[:, 5:-2]&v[:, 6:-1]&v[:, 7:]
+                    cg = (a32[:, :-7]<<10)|(a32[:, 1:-6]<<8)|(a32[:, 2:-5]<<6)|(a32[:, 5:-2]<<4)|(a32[:, 6:-1]<<2)|a32[:, 7:]
+                elif gi == 1:
+                    ok = v[:, :-8]&v[:, 1:-7]&v[:, 2:-6]&v[:, 6:-2]&v[:, 7:-1]&v[:, 8:]
+                    cg = (a32[:, :-8]<<10)|(a32[:, 1:-7]<<8)|(a32[:, 2:-6]<<6)|(a32[:, 6:-2]<<4)|(a32[:, 7:-1]<<2)|a32[:, 8:]
+                else:
+                    ok = v[:, :-9]&v[:, 1:-8]&v[:, 6:-3]&v[:, 7:-2]&v[:, 8:-1]&v[:, 9:]
+                    cg = (a32[:, :-9]<<10)|(a32[:, 1:-8]<<8)|(a32[:, 6:-3]<<6)|(a32[:, 7:-2]<<4)|(a32[:, 8:-1]<<2)|a32[:, 9:]
+                fk = cg[ok]; off = gi * 4096
+                cntg[off:off+4096] += np.bincount(fk, minlength=4096)
+                for ch in range(8):
+                    sumg[ch, off:off+4096] += np.bincount(fk, weights=np.broadcast_to(t_ch[:, ch:ch+1], cg.shape)[ok], minlength=4096)
+    z7 = sum7 / (np.sqrt(cnt7 + 25.0)[None, :] * t_std[:, None])
+    zg = sumg / (np.sqrt(cntg + 25.0)[None, :] * t_std[:, None])
+    rc7 = np.array([_rc(c, 7) for c in range(16384)], np.int32)
+    rc6 = np.array([_rc(c, 6) for c in range(4096)], np.int32)
+    rc_g = np.arange(12288, dtype=np.int32); rc_g[:4096] = rc6; rc_g[4096:8192] = 4096 + rc6
+    s7_str = [_c2s(c, 7) for c in range(16384)]
+    sg_str = [_c2s(c & 4095, 6) for c in range(12288)]
+    is_homopoly = lambda s: any(b * 6 in s for b in "ACGT")
+
+    def shares_6mer(a, b):
+        b_rc = b.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+        sub_a = {a[j:j + 6] for j in range(len(a) - 5)}
+        return any(t[i:i + 6] in sub_a for t in (b, b_rc) for i in range(len(t) - 5))
+
+    zd, zh, zdh1, zhh1, zdh2, zhh2, zdn, zhn = z7
+    buckets_7 = [
+        (0, -(np.maximum(zd, zdh1) - 0.45 * zh), 28, zd, +1.0),
+        (1, -(np.maximum(zh, zhh1) - 0.45 * zd), 26, zh, +1.0),
+        (0, -zdh2, 30, zdh2, +1.0), (1, -zhh2, 24, zhh2, +1.0),
+        (3, np.minimum(zd, zdn), 26, zdn, -1.0), (4, np.minimum(zh, zhn), 20, zhn, -1.0),
+        (2, -0.71 * (zd + zh), 22, 0.71 * (zd + zh), +1.0),
+        (0, -zd, 24, zd, +1.0), (1, -zh, 20, zh, +1.0),
+    ]
+    seeds, roles, stypes, s_zvec, s_sdir = [], [], [], [], []
+    kept_by_role = {r: [] for r in range(5)}
+    used_c7, gaf_kept, n_gapped = set(), False, 44
+    for rl, sc_v, qt, zv, sdir in buckets_7:
+        ad = 0
+        for c in np.argsort(sc_v):
+            c = int(c); cn = min(c, int(rc7[c])); s7c = s7_str[c]
+            if (rl, cn) in used_c7 or cnt7[c] < 40 or is_homopoly(s7c):
+                continue
+            if len({s7c[j:j+2] for j in range(6)}) <= 2:
+                if sdir > 0 and (set(s7c) == {"G", "A"} or set(s7c) == {"C", "T"}) and not gaf_kept:
+                    gaf_kept = True
+                else:
+                    continue
+            if any(shares_6mer(s7c, p) for p in kept_by_role[rl]):
+                continue
+            used_c7.add((rl, cn)); kept_by_role[rl].append(s7c)
+            seeds.append(c); roles.append(rl); stypes.append(0); s_zvec.append(zv); s_sdir.append(sdir)
+            ad += 1
+            if ad >= qt or len(seeds) >= M_total - n_gapped:
+                break
+        if len(seeds) >= M_total - n_gapped:
+            break
+
+    zgd, zgh, zgdh2, zghh2, zgdn, zghn = zg[0], zg[1], zg[4], zg[5], zg[6], zg[7]
+    used_cg = set()
+    for rl, sc_v, qt, zv, sdir in [(0, -np.maximum(zgd, zgdh2), 18, zgd, +1.0), (1, -np.maximum(zgh, zghh2), 14, zgh, +1.0), (3, zgdn, 7, zgdn, -1.0), (4, zghn, 5, zghn, -1.0)]:
+        ad = 0
+        for c in np.argsort(sc_v):
+            c = int(c); cn = min(c, int(rc_g[c])); s6c = sg_str[c]
+            if cn in used_cg or cntg[c] < 40 or len({s6c[j:j+2] for j in range(5)}) <= 2 or is_homopoly(s6c):
+                continue
+            gm = c >> 12
+            if any((old >> 12) == gm and bin((((c ^ old) | ((c ^ old) >> 1)) & 0x0555)).count("1") <= 1 for old in used_cg):
+                continue
+            used_cg.add(cn); seeds.append(c); roles.append(rl); stypes.append(1); s_zvec.append(zv); s_sdir.append(sdir)
+            ad += 1
+            if ad >= qt or len(seeds) >= M_total:
+                break
+        if len(seeds) >= M_total:
+            break
+
+    M = len(seeds)
+    adj7, adjg = [[] for _ in range(16384)], [[] for _ in range(12288)]
+    c7_all, cg_all = np.arange(16384, dtype=np.uint32), np.arange(4096, dtype=np.uint32)
+    for m in range(M):
+        zv, sdir = s_zvec[m], s_sdir[m]
+        if stypes[m] == 0:
+            sd0 = np.uint32(seeds[m])
+            df = c7_all ^ sd0; bdiff = (df | (df >> 1)) & np.uint32(0x1555)
+            mm = sum(((bdiff >> (2 * j)) & 1) for j in range(7))
+            sz = sdir * zv
+            adj7[int(sd0)].append((m, 1.0))
+            for nb in np.where((mm == 1) & (sz >= -0.5))[0]:
+                adj7[int(nb)].append((m, 0.86 if sz[nb] >= 2.0 else 0.72))
+            for nb in np.where((mm == 2) & (sz >= 1.0))[0]:
+                adj7[int(nb)].append((m, 0.18))
+        else:
+            cg0 = seeds[m]; gm_off = (cg0 >> 12) * 4096
+            df = cg_all ^ np.uint32(cg0 & 4095); bdiff = (df | (df >> 1)) & np.uint32(0x0555)
+            mm = sum(((bdiff >> (2 * j)) & 1) for j in range(6))
+            sz = sdir * zv[gm_off:gm_off + 4096]
+            adjg[cg0].append((m, 1.0))
+            for nb in np.where((mm == 1) & (sz >= 0.5))[0]:
+                adjg[gm_off + int(nb)].append((m, 0.55))
+
+    def pack_csr(adj):
+        head = np.zeros(len(adj) + 1, np.int32); mids, ws = [], []
+        for k, lst in enumerate(adj):
+            head[k + 1] = head[k] + len(lst)
+            for mid, w in lst: mids.append(mid); ws.append(w)
+        if not mids: mids, ws = [0], [0.0]
+        return head, np.array(mids, np.int32), np.array(ws, np.float32)
+
+    h7_head, h7_mid, h7_w = pack_csr(adj7)
+    hg_head, hg_mid, hg_w = pack_csr(adjg)
+    yds, yhs = (d - d.mean()) / (d.std() + 1e-8), (h - h.mean()) / (h.std() + 1e-8)
+    rw = np.ascontiguousarray(np.column_stack([
+        np.maximum(0.0, yds - 0.25 * yhs - 0.60), np.maximum(0.0, yhs - 0.25 * yds - 0.60),
+        np.maximum(0.0, 0.71 * (yds + yhs) - 0.65), np.maximum(0.0, -yds - 0.65), np.maximum(0.0, -yhs - 0.65),
+    ]), np.float32)
+    roles_arr = np.array(roles, np.int32)
+    fg_tr, bg_tr = np.zeros((M, 10, 64), np.float64), np.zeros((M, 10, 64), np.float64)
+    lib2.build_trinuc_pwms_wide_cpp(_ptr(seq_u8), _ptr(rc_u8), N, L, _ptr(rw), 5, _ptr(roles_arr), _ptr(h7_head), _ptr(h7_mid), _ptr(h7_w), _ptr(hg_head), _ptr(hg_mid), _ptr(hg_w), M, _ptr(fg_tr), _ptr(bg_tr))
+    bf = np.array([(seq_u8 == b).mean() for b in range(4)], np.float64); bf /= bf.sum()
+    dp2 = (bf[:, None] * bf[None, :]).reshape(4, 4)
+    tp3 = (bf[:, None, None] * bf[None, :, None] * bf[None, None, :]).reshape(4, 4, 4)
+    lL, lM, lR = np.full((M, 4097), -50.0, np.float32), np.full((M, 257), -50.0, np.float32), np.full((M, 4097), -50.0, np.float32)
+    cd6, cd4 = np.arange(4096), np.arange(256)
+    b6 = np.stack([(cd6 >> (2 * (5 - j))) & 3 for j in range(6)], axis=1)
+    b4 = np.stack([(cd4 >> (2 * (3 - j))) & 3 for j in range(4)], axis=1)
+    for m in range(M):
+        ft, bt = fg_tr[m].reshape(10, 4, 4, 4), bg_tr[m].reshape(10, 4, 4, 4)
+        fm, bm = np.zeros((12, 4)), np.zeros((12, 4))
+        for j in range(10): fm[j] = ft[j].sum(axis=(1, 2)); bm[j] = bt[j].sum(axis=(1, 2))
+        fm[10], bm[10] = ft[9].sum(axis=(0, 2)), bt[9].sum(axis=(0, 2))
+        fm[11], bm[11] = ft[9].sum(axis=(0, 1)), bt[9].sum(axis=(0, 1))
+        fd, bd = np.zeros((11, 4, 4)), np.zeros((11, 4, 4))
+        for j in range(10): fd[j] = ft[j].sum(axis=2); bd[j] = bt[j].sum(axis=2)
+        fd[10], bd[10] = ft[9].sum(axis=0), bt[9].sum(axis=0)
+        p1 = (fm + 12.0 * bf[None, :]) / (fm + 12.0 * bf[None, :]).sum(1, keepdims=True)
+        q1 = 0.25 * ((bm + 20.0 * bf[None, :]) / (bm + 20.0 * bf[None, :]).sum(1, keepdims=True)) + 0.75 * bf[None, :]
+        L1 = np.log(p1 / q1); L1 -= (L1 * bf[None, :]).sum(1, keepdims=True)
+        p2 = (fd + 20.0 * dp2[None, :, :]) / (fd + 20.0 * dp2[None, :, :]).sum(axis=(1, 2), keepdims=True)
+        q2 = 0.25 * ((bd + 28.0 * dp2[None, :, :]) / (bd + 28.0 * dp2[None, :, :]).sum(axis=(1, 2), keepdims=True)) + 0.75 * dp2[None, :, :]
+        D2 = 0.35 * (np.log(p2 / np.maximum(p1[:-1, :, None] * p1[1:, None, :], 1e-8)) - np.log(q2 / np.maximum(q1[:-1, :, None] * q1[1:, None, :], 1e-8)))
+        D2 -= (D2 * dp2[None, :, :]).sum(axis=(1, 2), keepdims=True)
+        p3 = (ft + 36.0 * tp3[None, :, :, :]) / (ft + 36.0 * tp3[None, :, :, :]).sum(axis=(1, 2, 3), keepdims=True)
+        q3 = 0.25 * ((bt + 48.0 * tp3[None, :, :, :]) / (bt + 48.0 * tp3[None, :, :, :]).sum(axis=(1, 2, 3), keepdims=True)) + 0.75 * tp3[None, :, :, :]
+        p3_m1 = np.maximum(p2[:-1, :, :, None] * p2[1:, None, :, :] / np.maximum(p1[1:-1, None, :, None], 1e-8), 1e-8)
+        q3_m1 = np.maximum(q2[:-1, :, :, None] * q2[1:, None, :, :] / np.maximum(q1[1:-1, None, :, None], 1e-8), 1e-8)
+        T3 = 0.24 * (np.log(p3 / p3_m1) - np.log(q3 / q3_m1))
+        T3 -= (T3 * tp3[None, :, :, :]).sum(axis=(1, 2, 3), keepdims=True)
+        dp_v = L1[0, :, None] + L1[1, None, :] + D2[0]
+        for j in range(10): dp_v = (dp_v[:, :, None] + L1[j+2, None, None, :] + D2[j+1, None, :, :] + T3[j]).max(axis=0)
+        sf_v = 9.6 / max(float(dp_v.max()), 1.0)
+        L1 *= sf_v; D2 *= sf_v; T3 *= sf_v
+        lL[m, :4096] = sum(L1[j, b6[:, j]] for j in range(6)) + sum(D2[j, b6[:, j], b6[:, j+1]] for j in range(5)) + sum(T3[j, b6[:, j], b6[:, j+1], b6[:, j+2]] for j in range(4))
+        lM[m, :256] = D2[5, b4[:, 1], b4[:, 2]] + T3[4, b4[:, 0], b4[:, 1], b4[:, 2]] + T3[5, b4[:, 1], b4[:, 2], b4[:, 3]]
+        lR[m, :4096] = sum(L1[j+6, b6[:, j]] for j in range(6)) + sum(D2[j+6, b6[:, j], b6[:, j+1]] for j in range(5)) + sum(T3[j+6, b6[:, j], b6[:, j+1], b6[:, j+2]] for j in range(4))
+    return np.ascontiguousarray(lL), np.ascontiguousarray(lM), np.ascontiguousarray(lR), np.ascontiguousarray(roles_arr), M
+
+
+def _v2_build_256_wide_pwms(lib2, lL_0, lM_0, lR_0, seq_tr, rc_tr, y_tr):
+    N_tr, L = seq_tr.shape
+    d, h = y_tr[:, 0], y_tr[:, 1]
+    role_w = np.ascontiguousarray(np.column_stack([
+        np.maximum(0.0, d - 1.1) * (h < 0.4), np.maximum(0.0, h - 1.1) * (d < 0.4),
+        np.maximum(0.0, 0.5 * (d + h) - 1.3), np.maximum(0.0, -d - 0.85), np.maximum(0.0, -h - 0.95),
+    ]), np.float32)
+    s_sub = seq_tr[::2, 10:239]
+    valid = (s_sub <= 3)
+    v7 = valid[:, :-6].copy()
+    for j in range(1, 7): v7 &= valid[:, j:s_sub.shape[1] - 6 + j]
+    c7 = np.zeros_like(s_sub[:, :-6], dtype=np.int32)
+    for j in range(7): c7 = (c7 << 2) | (s_sub[:, j:s_sub.shape[1] - 6 + j].astype(np.int32) & 3)
+    codes = np.arange(16384, dtype=np.int32); rc7 = np.zeros(16384, dtype=np.int32); tmp = codes.copy()
+    for _ in range(7): rc7 = (rc7 << 2) | (3 - (tmp & 3)); tmp >>= 2
+    can7 = np.minimum(codes, rc7)
+    rw_sub = role_w[::2]
+    cnt7 = np.bincount(c7[v7].ravel(), minlength=16384).astype(np.float64)
+    cnt7 = cnt7 + cnt7[rc7] + 20.0
+    seeds, s_roles, used_can = [], [], set()
+    for rl in range(5):
+        fg7 = np.bincount(c7[v7].ravel(), weights=np.broadcast_to(rw_sub[:, rl:rl+1], c7.shape)[v7].ravel(), minlength=16384)
+        fg7 = fg7 + fg7[rc7]
+        mu_r = float(rw_sub[:, rl].mean()) + 1e-6
+        order = np.argsort(-((fg7 - cnt7 * mu_r) / np.sqrt(cnt7 * mu_r)))
+        picked_r = 0
+        for code in order:
+            if cnt7[code] < 120 or int(can7[code]) in used_can or len({((code >> (2*j)) & 15) for j in range(6)}) < 3:
+                continue
+            used_can.add(int(can7[code])); seeds.append(int(code)); s_roles.append(rl); picked_r += 1
+            if picked_r >= (36 if rl in (0, 3) else 24):
+                break
+    seed_c7, seed_rl = np.array(seeds, dtype=np.int32), np.array(s_roles, dtype=np.int32)
+    K_s = len(seed_c7)
+    fg_tr, bg_glob = np.zeros((K_s, 640), dtype=np.float64), np.zeros(64, dtype=np.float64)
+    lib2.mine_uniform_trinuc_pwms_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(role_w), 5, _ptr(seed_c7), _ptr(seed_rl), K_s, _ptr(fg_tr), _ptr(bg_glob))
+    fg3, bg3 = fg_tr.reshape(K_s, 10, 16, 4), bg_glob.reshape(1, 1, 16, 4)
+    p_fg0 = fg_tr.reshape(K_s, 10, 64)[:, 0, :] + 1.5; p_fg0 /= p_fg0.sum(1, keepdims=True)
+    p_bg0 = bg_glob[None, :] + 1.5; p_bg0 /= p_bg0.sum(1, keepdims=True)
+    llo0 = np.log2(p_fg0 / p_bg0)
+    cond_fg = fg3[:, 1:, :, :] + 0.8; cond_fg /= cond_fg.sum(3, keepdims=True)
+    cond_bg = bg3 + 0.8; cond_bg /= cond_bg.sum(3, keepdims=True)
+    llo_c = np.log2(cond_fg / cond_bg)
+    c6_all = np.arange(4096, dtype=np.int32)
+    b6 = [(c6_all >> (2 * (5 - u))) & 3 for u in range(6)]
+    lL_cand = llo0[:, (b6[0] << 4) | (b6[1] << 2) | b6[2]].copy()
+    for j_step in (1, 2, 3):
+        lL_cand += llo_c[:, j_step - 1, (b6[j_step] << 2) | b6[j_step + 1], b6[j_step + 2]]
+    c4_all = np.arange(256, dtype=np.int32)
+    b4 = [(c4_all >> (2 * (3 - u))) & 3 for u in range(4)]
+    lM_cand = llo_c[:, 3, (b4[0] << 2) | b4[1], b4[2]] + llo_c[:, 4, (b4[1] << 2) | b4[2], b4[3]]
+    lR_cand = np.zeros((K_s, 4096), dtype=np.float64)
+    for u_r, j_step in enumerate((6, 7, 8, 9)):
+        lR_cand += llo_c[:, j_step - 1, (b6[u_r] << 2) | b6[u_r + 1], b6[u_r + 2]]
+    sig_exist = np.hstack([lL_0[:, :4096], lR_0[:, :4096]]).astype(np.float32)
+    sig_exist -= sig_exist.mean(1, keepdims=True); sig_exist /= (np.linalg.norm(sig_exist, axis=1, keepdims=True) + 1e-6)
+    sig_cand = np.hstack([lL_cand, lR_cand]).astype(np.float32)
+    sig_cand -= sig_cand.mean(1, keepdims=True)
+    info_cand = lL_cand.var(1) + lM_cand.var(1) + lR_cand.var(1)
+    sig_cand_n = sig_cand / (np.linalg.norm(sig_cand, axis=1, keepdims=True) + 1e-6)
+    order_c = np.argsort(-info_cand)
+    keep_c, cur_sigs = [], list(sig_exist)
+    for idx in order_c:
+        v = sig_cand_n[idx]
+        if max(float(abs(np.dot(v, u))) for u in cur_sigs) < 0.78:
+            keep_c.append(idx); cur_sigs.append(v)
+        if len(keep_c) == 64: break
+    for idx in order_c:
+        if len(keep_c) == 64: break
+        if idx not in keep_c: keep_c.append(idx)
+    lL_new, lM_new, lR_new = np.full((64, 4097), -30.0, np.float32), np.full((64, 257), -30.0, np.float32), np.full((64, 4097), -30.0, np.float32)
+    lL_new[:, :4096], lM_new[:, :256], lR_new[:, :4096] = lL_cand[keep_c].astype(np.float32), lM_cand[keep_c].astype(np.float32), lR_cand[keep_c].astype(np.float32)
+    lL_256 = np.ascontiguousarray(np.vstack([lL_0, lL_new]), np.float32)
+    lM_256 = np.ascontiguousarray(np.vstack([lM_0, lM_new]), np.float32)
+    lR_256 = np.ascontiguousarray(np.vstack([lR_0, lR_new]), np.float32)
+    W = L - 11
+    p_grid = np.arange(0, W, 6, dtype=np.int32); q_grid = (W - 1) - p_grid
+    sf_c, sr_c = seq_tr[::128], rc_tr[::128]
+    c6f_L = np.zeros((len(sf_c), len(p_grid)), np.int32); c4f_M = np.zeros_like(c6f_L); c6f_R = np.zeros_like(c6f_L)
+    c6r_L = np.zeros_like(c6f_L); c4r_M = np.zeros_like(c6f_L); c6r_R = np.zeros_like(c6f_L)
+    vf = np.ones((len(sf_c), len(p_grid)), dtype=bool)
+    for j in range(12):
+        bf, br = sf_c[:, p_grid + j].astype(np.int32), sr_c[:, q_grid + j].astype(np.int32)
+        vf &= (bf <= 3) & (br <= 3); bf &= 3; br &= 3
+        if j < 6: c6f_L = (c6f_L << 2) | bf; c6r_L = (c6r_L << 2) | br
+        if 4 <= j < 8: c4f_M = (c4f_M << 2) | bf; c4r_M = (c4r_M << 2) | br
+        if j >= 6: c6f_R = (c6f_R << 2) | bf; c6r_R = (c6r_R << 2) | br
+    em_cal = np.maximum(lL_256[:, c6f_L[vf]] + lM_256[:, c4f_M[vf]] + lR_256[:, c6f_R[vf]], lL_256[:, c6r_L[vf]] + lM_256[:, c4r_M[vf]] + lR_256[:, c6r_R[vf]])
+    mu_pot_256 = np.ascontiguousarray(np.quantile(em_cal, 0.9982, axis=1).astype(np.float32) + np.float32(1.65), np.float32)
+    return lL_256, lM_256, lR_256, mu_pot_256
+
+
+def fit_and_save(checkpoint_dir, stage="all"):
+    """
+    Closed-form zero-gradient fit of HL v2 Core6 strictly on Train (data/train_packed.npz).
+    Never reads Validation or Test splits.
+    """
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    os.makedirs(FIT_CACHE_DIR, exist_ok=True)
+    lib1 = compile_hl_lib()
+    lib2 = compile_hl_v2_lib()
+    seq_tr, rc_tr, y_tr, folds = _load_train_unique()
+    N_tr, L = seq_tr.shape
+    d, h = y_tr[:, 0], y_tr[:, 1]
+
+    # 1. Fit HL v1 7-View Base -> hl_v2_base.npz
+    if stage in ("all", "base"):
+        fit_stage_e1(lib1); fit_stage_e2(lib1); fit_stage_e37(lib1); fit_stage_e69a(lib1)
+        c1 = np.load(os.path.join(FIT_CACHE_DIR, "stage_e1.npz"))
+        c2 = np.load(os.path.join(FIT_CACHE_DIR, "stage_e237.npz"))
+        c69 = np.load(os.path.join(FIT_CACHE_DIR, "stage_e69a.npz"))
+        W7_6 = (0.5 * (c2["W7"][:, :6].astype(np.float32) + c2["W7"][:, 6:].astype(np.float32))).astype(np.float16)
+        b7_6 = (0.5 * (c2["b7"][:6] + c2["b7"][6:])).astype(np.float32)
+        W9_10 = (0.5 * (c69["W9a"][:, :10].astype(np.float32) + c69["W9a"][:, 10:].astype(np.float32))).astype(np.float16)
+        b9_10 = (0.5 * (c69["b9a"][:10] + c69["b9a"][10:])).astype(np.float32)
+        e7_oof = 0.5 * (c2["oof_7"][:, :6] + c2["oof_7"][:, 6:])
+        e9_oof = 0.5 * (c69["oof_9a"][:, :10] + c69["oof_9a"][:, 10:])
+        C_tr_raw = np.hstack([c1["oof_1v2"], c2["pA_oof"], c2["pB_oof"], c2["oof_3"], c69["oof_6_32"], e7_oof, e9_oof, c1["Z1v2"], c2["X_field"], c2["Z3_win"], c69["Z9a"]]).astype(np.float32)
+        v1_cmu = C_tr_raw.mean(0, keepdims=True, dtype=np.float64).astype(np.float32)
+        v1_csd = np.maximum(C_tr_raw.std(0, keepdims=True, dtype=np.float64), 1e-5).astype(np.float32)
+        Cn_tr = np.clip((C_tr_raw - v1_cmu) / v1_csd, -5.0, 5.0).astype(np.float32)
+        _v2_fast_savez(
+            os.path.join(checkpoint_dir, "hl_v2_base.npz"),
+            e1_lL=c1["lL"], e1_lM256=c1["lM256"], e1_lR=c1["lR"], e1_roles=c1["roles"],
+            e1_t6z=c1["t6z"], e1_t7=c1["t7"], e1_t8=c1["t8"], e1_tgk=c1["tgk"], e1_W1=c1["W1"], e1_b1=c1["b1"],
+            e2_WA=c2["WA"], e2_bA=c2["bA"], e2_WB=c2["WB"], e2_bB=c2["bB"], e2_idx48=c2["idx48"],
+            e2_s7_n=c2["s7_n"], e2_s7_i=c2["s7_i"], e2_s7_v=c2["s7_v"],
+            e2_s8_n=c2["s8_n"], e2_s8_i=c2["s8_i"], e2_s8_v=c2["s8_v"],
+            e2_s9_n=c2["s9_n"], e2_s9_i=c2["s9_i"], e2_s9_v=c2["s9_v"],
+            e2_sg_n=c2["sg_n"], e2_sg_i=c2["sg_i"], e2_sg_v=c2["sg_v"],
+            e3_mu_u=c2["mu_u3"], e3_sd_u=c2["sd_u3"], e3_P_win=c2["P_win"], e3_C_win=c2["C_win"],
+            e3_g1=c2["g1_3"], e3_g2=c2["g2_3"], e3_W3=c2["W3"], e3_b3=c2["b3"],
+            e6_sg8_n=c69["sg8_n"], e6_sg8_i=c69["sg8_i"], e6_sg8_v=c69["sg8_v"], e6_kg8=c69["kg8"],
+            e6_s10_n=c69["s10_n"], e6_s10_i=c69["s10_i"], e6_s10_v=c69["s10_v"], e6_k10=c69["k10"], e6_W6=c69["W6_32"], e6_b6=c69["b6_32"],
+            e9_top7_slot=c69["top7_slot"], e7_W7=W7_6, e7_b7=b7_6, e9_W9a=W9_10, e9_b9a=b9_10,
+            v1_cmu=v1_cmu, v1_csd=v1_csd, v1_head_lim=np.int32(104),
+        )
+        np.savez(os.path.join(FIT_CACHE_DIR, "v2_base_oof.npz"), Cn_tr=Cn_tr, e9a_tr=e9_oof)
+
+    cb = np.load(os.path.join(checkpoint_dir, "hl_v2_base.npz"))
+    s2 = np.float32(0.70710678)
+    c3, _ = _v2_canon_map_vec(3); c4, _ = _v2_canon_map_vec(4); c5, _ = _v2_canon_map_vec(5)
+    c6, _ = _v2_canon_map_vec(6); c7, _ = _v2_canon_map_vec(7); c8, _ = _v2_canon_map_vec(8)
+    c9, _ = _v2_canon_map_vec(9); c10, _ = _v2_canon_map_vec(10, True); c11, _ = _v2_canon_map_vec(11, True)
+
+    def nm_st(arr):
+        a32 = arr.astype(np.float32)
+        return a32.mean(0, keepdims=True, dtype=np.float64).astype(np.float32), np.maximum(a32.std(0, keepdims=True, dtype=np.float64), 1e-5).astype(np.float32)
+
+    # 2. Fit Engine G -> hl_v2_eng_g.npz
+    if stage in ("all", "g"):
+        lL_256, lM_256, lR_256, mu_pot_256 = _v2_build_256_wide_pwms(lib2, cb["e1_lL"].astype(np.float32), cb["e1_lM256"].astype(np.float32), cb["e1_lR"].astype(np.float32), seq_tr, rc_tr, y_tr)
+        lL_256 = np.ascontiguousarray(lL_256.astype(np.float16).astype(np.float32))
+        lM_256 = np.ascontiguousarray(lM_256.astype(np.float16).astype(np.float32))
+        lR_256 = np.ascontiguousarray(lR_256.astype(np.float16).astype(np.float32))
+        V_raw_g = 256 * 24 + (256 * 257 // 2) * 8
+        df_g = np.zeros(V_raw_g, np.int32)
+        lib2.pw_build_csr_cpp(_ptr(np.ascontiguousarray(seq_tr[::4])), _ptr(np.ascontiguousarray(rc_tr[::4])), len(seq_tr[::4]), L, _ptr(lL_256), _ptr(lM_256), _ptr(lR_256), _ptr(mu_pot_256), 256, 0, _ptr(df_g), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_g)
+        keep_g = (df_g >= 2); D_act_g = int(keep_g.sum())
+        remap_g = np.full(V_raw_g, -1, np.int32); remap_g[keep_g] = np.arange(D_act_g, dtype=np.int32)
+        df_act_g = df_g[keep_g].astype(np.float32) * 4.0; rids_g = np.where(keep_g)[0]
+        fs_g = (0.50 + 0.20 * np.log(float(N_tr) / (df_act_g + 15.0))).astype(np.float16).astype(np.float32)
+        pen_g = np.where(rids_g < 256 * 24, 0.55, 1.15).astype(np.float32)
+        rnnz_g = np.zeros(N_tr, np.int32); S15_g = np.zeros((N_tr, 15, 20), np.float32)
+        lib2.pw_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(lL_256), _ptr(lM_256), _ptr(lR_256), _ptr(mu_pot_256), 256, 1, _ptr(rnnz_g), _ptr(S15_g), _ptr(remap_g), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_g)
+        indptr_g = np.zeros(N_tr + 1, np.int64); np.cumsum(rnnz_g, out=indptr_g[1:])
+        idx_g = np.memmap(os.path.join(FIT_CACHE_DIR, "g_idx.bin"), mode="w+", dtype=np.int32, shape=(int(indptr_g[-1]),))
+        dat_g = np.memmap(os.path.join(FIT_CACHE_DIR, "g_dat.bin"), mode="w+", dtype=np.uint16, shape=(int(indptr_g[-1]),))
+        lib2.pw_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(lL_256), _ptr(lM_256), _ptr(lR_256), _ptr(mu_pot_256), 256, 2, ct.c_void_p(0), ct.c_void_p(0), _ptr(remap_g), _ptr(fs_g), _ptr(indptr_g), _ptr(idx_g), _ptr(dat_g), V_raw_g)
+        Y8_g = np.ascontiguousarray(np.column_stack([d, h, np.maximum(0., d - 0.9), np.maximum(0., h - 0.9), np.maximum(0., d - 2.1), np.maximum(0., h - 2.1), np.minimum(0., d + 0.7), np.minimum(0., h + 0.7)]), np.float32)
+        lams_g = [0.50, 1.80]
+        Hlin_g = np.empty((N_tr, 16), np.float32)
+        for fid in range(4):
+            tr_r, va_r = np.where(folds != fid)[0].astype(np.int32), np.where(folds == fid)[0].astype(np.int32)
+            scf = float(len(tr_r)) / float(N_tr)
+            rf = _v2_solve_pcg_multi_lam(lib2, indptr_g, idx_g, dat_g, tr_r, D_act_g, Y8_g, pen_g, sorted([l * scf for l in lams_g], reverse=True))
+            for li, ld in enumerate(lams_g):
+                Wf, bf = rf[ld * scf]; buf = np.empty((len(va_r), 8), np.float32)
+                lib2.csr_matvec8_cpp(_ptr(indptr_g), _ptr(idx_g), _ptr(dat_g), _ptr(va_r), len(va_r), _ptr(Wf), _ptr(bf), _ptr(buf))
+                Hlin_g[va_r, 8*li:8*(li+1)] = buf
+        rall_g = _v2_solve_pcg_multi_lam(lib2, indptr_g, idx_g, dat_g, np.arange(N_tr, dtype=np.int32), D_act_g, Y8_g, pen_g, sorted(lams_g, reverse=True))
+        W16_g = np.hstack([rall_g[ld][0] for ld in lams_g]).astype(np.float32)
+        b16_g = np.concatenate([rall_g[ld][1] for ld in lams_g]).astype(np.float32)
+        wsc_g, wq_g = _v2_quantize_rows_i8(W16_g, keep_frac=1.0)
+        del idx_g, dat_g
+        os.remove(os.path.join(FIT_CACHE_DIR, "g_idx.bin")); os.remove(os.path.join(FIT_CACHE_DIR, "g_dat.bin"))
+        mu_sg, sd_sg = S15_g.mean(axis=(0, 1), keepdims=True).astype(np.float32), np.maximum(S15_g.std(axis=(0, 1), keepdims=True), 1e-4).astype(np.float32)
+        Sn_g = np.clip((S15_g - mu_sg) / sd_sg, -5., 5.).astype(np.float32)
+        Hmu_g, Hsd_g = Hlin_g.mean(0, keepdims=True), np.maximum(Hlin_g.std(0, keepdims=True), 1e-5)
+        Hln_g = ((Hlin_g - Hmu_g) / Hsd_g).astype(np.float32)
+        Eg = np.ascontiguousarray(np.hstack([Hln_g * 1.4, np.concatenate([(Sn_g[:, :7, :] + Sn_g[:, 14:7:-1, :]) * s2, Sn_g[:, 7:8, :]], axis=1).reshape(N_tr, 160)]), np.float32)
+        Og = np.ascontiguousarray(((Sn_g[:, 14:7:-1, :] - Sn_g[:, :7, :]) * s2).reshape(N_tr, 140), np.float32)
+        Cg2 = _v2_euclidean_kmeans(np.vstack([np.hstack([Eg[::4], Og[::4]]), np.hstack([Eg[::4], -Og[::4]])]), 4096, n_iter=8, seed=717).astype(np.float16).astype(np.float32)
+        Cg_ET, Cg_OT, cg_n2 = np.ascontiguousarray(Cg2[:, :176].T, np.float32), np.ascontiguousarray(Cg2[:, 176:].T, np.float32), np.ascontiguousarray((Cg2 ** 2).sum(1), np.float32)
+        med_g = float(np.median(np.maximum(0.0, ((Eg[:2048]**2).sum(1)+(Og[:2048]**2).sum(1))[:, None] + cg_n2[None, :] - 2.0*(Eg[:2048]@Cg_ET + Og[:2048]@Cg_OT))))
+        gg_p = np.array([0.60 / max(med_g, 1.0), 1.85 / max(med_g, 1.0), 1.20 / max(med_g, 1.0)], np.float32)
+
+        def b_g2(idx):
+            eb, ob = Eg[idx], Og[idx]; xn2 = np.ascontiguousarray((eb**2).sum(1)+(ob**2).sum(1), np.float32); xk = np.empty((len(idx), 4096), np.float32)
+            lib2.eval_z2_dense_krr_cpp(_ptr(np.ascontiguousarray(eb@Cg_ET)), _ptr(np.ascontiguousarray(ob@Cg_OT)), _ptr(xn2), _ptr(cg_n2), len(idx), 4096, ct.c_float(gg_p[0]), ct.c_float(gg_p[1]), ct.c_float(gg_p[2]), _ptr(xk))
+            return np.hstack([Hln_g[idx], eb, xk])
+
+        xb0 = b_g2(np.arange(2048)); mu2_g, isd2_g = xb0.mean(0, keepdims=True).astype(np.float32), (np.float32(1.0) / np.sqrt(xb0.var(0, keepdims=True) + 0.008)).astype(np.float32)
+        Dg2 = 4288; pen2_g = np.ones(Dg2, np.float32); pen2_g[:16] = 0.15; pen2_g[16:192] = 0.55
+        Gall_g = np.zeros((Dg2, Dg2), np.float32, order="F"); Gfb_g = np.zeros((Dg2, Dg2), np.float32, order="F")
+        Hf_g, sxf_g, syf_g, nsf_g = [], [], [], []
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; Gfb_g.fill(0.0); Hf = np.zeros((Dg2, 8), np.float64); sxf = np.zeros(Dg2, np.float64)
+            for a0 in range(0, len(ms), 4096):
+                Xb = b_g2(ms[a0:a0+4096]); np.subtract(Xb, mu2_g, out=Xb); np.multiply(Xb, isd2_g, out=Xb)
+                _v2_blas.ssyrk(alpha=1.0, a=Xb.T, beta=1.0, c=Gfb_g, lower=0, trans=0, overwrite_c=1)
+                Hf += (Y8_g[ms[a0:a0+4096]].T @ Xb).T.astype(np.float64); sxf += Xb.sum(0, dtype=np.float64)
+            Gall_g += Gfb_g; np.save(os.path.join(FIT_CACHE_DIR, f"gg_{fid}.npy"), Gfb_g)
+            Hf_g.append(Hf); sxf_g.append(sxf); syf_g.append(Y8_g[ms].sum(0, dtype=np.float64)); nsf_g.append(len(ms))
+        lams2_g = [4000., 14000., 42000.]; oof2_g = np.empty((N_tr, 24), np.float32)
+        Hall_g, sxall_g, syall_g = sum(Hf_g), sum(sxf_g), sum(syf_g)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; np.subtract(Gall_g, np.load(os.path.join(FIT_CACHE_DIR, f"gg_{fid}.npy")), out=Gfb_g); os.remove(os.path.join(FIT_CACHE_DIR, f"gg_{fid}.npy"))
+            mk = _v2_solve_gram_multi(Gfb_g, Hall_g - Hf_g[fid], sxall_g - sxf_g[fid], syall_g - syf_g[fid], N_tr - nsf_g[fid], lams2_g, pen2_g, 0.020)
+            Wc, bc = np.hstack([mk[l][0] for l in lams2_g]).astype(np.float32), np.concatenate([mk[l][1] for l in lams2_g]).astype(np.float32)
+            for a0 in range(0, len(ms), 4096):
+                Xb = (b_g2(ms[a0:a0+4096]) - mu2_g) * isd2_g; oof2_g[ms[a0:a0+4096]] = Xb @ Wc + bc
+        fm2_g = _v2_solve_gram_multi(Gall_g, Hall_g, sxall_g, syall_g, N_tr, lams2_g, pen2_g, 0.020); del Gall_g, Gfb_g
+        Wg_r, bg_r = np.hstack([fm2_g[l][0] for l in lams2_g]).astype(np.float32), np.concatenate([fm2_g[l][1] for l in lams2_g]).astype(np.float32)
+        H_g_tr = np.hstack([Hlin_g, oof2_g]).astype(np.float32)
+        nhm_g, nhs_g = nm_st(H_g_tr); nzm_g, nzs_g = nm_st(Eg)
+        pk_g, vr_g = _v2_pack_active_mask(remap_g, V_raw_g)
+        _v2_fast_savez(
+            os.path.join(checkpoint_dir, "hl_v2_eng_g.npz"),
+            lL_256=lL_256.astype(np.float16), lM_256=lM_256.astype(np.float16), lR_256=lR_256.astype(np.float16), mu_pot_256=mu_pot_256,
+            pack_mask=pk_g, V_raw=vr_g, feat_scale=fs_g.astype(np.float16), w_sc16=wsc_g, w_q16=wq_g, b16=b16_g,
+            mu_s=mu_sg, sd_s=sd_sg, H_mu=Hmu_g, H_sd=Hsd_g, C_g2=Cg2.astype(np.float16), g_params=gg_p,
+            Wg2_eff=(Wg_r * isd2_g.T).astype(np.float16), bg2_eff=(bg_r - (mu2_g * isd2_g) @ Wg_r).ravel().astype(np.float32),
+            norm_H_mu=nhm_g, norm_H_sd=nhs_g, norm_Z_mu=nzm_g, norm_Z_sd=nzs_g,
+        )
+        np.savez(os.path.join(FIT_CACHE_DIR, "v2_g_oof.npz"), H_tr=np.clip((H_g_tr - nhm_g)/nhs_g, -5., 5.), Z_tr=np.clip((Eg - nzm_g)/nzs_g, -5., 5.))
+
+    cg = np.load(os.path.join(checkpoint_dir, "hl_v2_eng_g.npz"))
+    lL_256 = np.ascontiguousarray(cg["lL_256"].astype(np.float32))
+    lM_256 = np.ascontiguousarray(cg["lM_256"].astype(np.float32))
+    lR_256 = np.ascontiguousarray(cg["lR_256"].astype(np.float32))
+    mu_pot_256 = np.ascontiguousarray(cg["mu_pot_256"], np.float32)
+    sig256 = np.hstack([lL_256[:, :4096], lM_256[:, :256], lR_256[:, :4096]]).astype(np.float32)
+    sig256 -= sig256.mean(1, keepdims=True); sig256 /= (np.linalg.norm(sig256, axis=1, keepdims=True) + 1e-6)
+    Up_s, sp_s, _ = np.linalg.svd(sig256, full_matrices=False)
+    P_pwm12 = np.ascontiguousarray(Up_s[:, :12] * np.sqrt(np.maximum(sp_s[:12], 1e-3))[None, :], np.float32)
+
+    # 3. Fit Engine K -> hl_v2_eng_k.npz
+    if stage in ("all", "k"):
+        m6_k, s6_k = _v2_build_pext64_masks(["XXX.XXX", "XXX..XXX", "XXX...XXX", "XXX.....XXX", "XX..XX..XX", "X.XXXX.X"], True)
+        m7_k, s7_k = _v2_build_pext64_masks(["XXX.X.XXX", "XXX..X..XXX", "XX.XXX.XX", "XX..XXX..XX", "XX...XXX...XX"], True)
+        m8_k, s8_k = _v2_build_pext64_masks(["XXXX.XXXX", "XXXX..XXXX", "XXXX....XXXX", "XXXX......XXXX", "XXXX.........XXXX", "XXX..XX..XXX", "XX..XXXX..XX"], True)
+        V_raw_k = 3080584; df_k = np.zeros(V_raw_k, np.int32)
+        lib2.mk_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(m6_k), _ptr(s6_k), _ptr(m7_k), _ptr(s7_k), _ptr(m8_k), _ptr(s8_k), 0, _ptr(df_k), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_k)
+        rids_k = np.arange(V_raw_k); keep_k = np.where((rids_k >= 699720) & (rids_k < 2796872), df_k >= 10, df_k >= 5)
+        D_act_k = int(keep_k.sum()); remap_k = np.full(V_raw_k, -1, np.int32); remap_k[keep_k] = np.arange(D_act_k, dtype=np.int32)
+        df_act_k = df_k[keep_k].astype(np.float32); act_k = rids_k[keep_k]
+        fs_k = (0.45 + 0.22 * np.log(float(N_tr) / (df_act_k + 10.0))).astype(np.float16).astype(np.float32)
+        pen_k = np.where(act_k < 43848, 0.70, np.where(act_k < 699720, 1.00, 1.35)).astype(np.float32)
+        rnnz_k = np.zeros(N_tr, np.int32)
+        lib2.mk_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(m6_k), _ptr(s6_k), _ptr(m7_k), _ptr(s7_k), _ptr(m8_k), _ptr(s8_k), 1, _ptr(rnnz_k), _ptr(remap_k), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_k)
+        indptr_k = np.zeros(N_tr + 1, np.int64); np.cumsum(rnnz_k, out=indptr_k[1:])
+        idx_k = np.memmap(os.path.join(FIT_CACHE_DIR, "k_idx.bin"), mode="w+", dtype=np.int32, shape=(int(indptr_k[-1]),))
+        dat_k = np.memmap(os.path.join(FIT_CACHE_DIR, "k_dat.bin"), mode="w+", dtype=np.uint16, shape=(int(indptr_k[-1]),))
+        lib2.mk_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(m6_k), _ptr(s6_k), _ptr(m7_k), _ptr(s7_k), _ptr(m8_k), _ptr(s8_k), 2, ct.c_void_p(0), _ptr(remap_k), _ptr(fs_k), _ptr(indptr_k), _ptr(idx_k), _ptr(dat_k), V_raw_k)
+        Y8_k = np.ascontiguousarray(np.column_stack([d, h, d - 0.55*h, h - 0.45*d, np.maximum(0., d - 1.0), np.maximum(0., h - 1.0), np.minimum(0., d + 0.6), (d > 1.8).astype(np.float32)]), np.float32)
+        lams_k = [0.85, 3.10]; Hlin_k = np.empty((N_tr, 16), np.float32); F256_k = np.empty((N_tr, 256), np.float32)
+        E45_k, O45_k = np.empty((N_tr, 45, 48), np.float16), np.empty((N_tr, 45, 32), np.float16)
+        E19_k, O19_k = np.empty((N_tr, 19, 64), np.float16), np.empty((N_tr, 19, 40), np.float16)
+        for fid in range(4):
+            tr_r, va_r = np.where(folds != fid)[0].astype(np.int32), np.where(folds == fid)[0].astype(np.int32)
+            scf = float(len(tr_r)) / float(N_tr)
+            rf = _v2_solve_pcg_multi_lam(lib2, indptr_k, idx_k, dat_k, tr_r, D_act_k, Y8_k, pen_k, sorted([l * scf for l in lams_k], reverse=True))
+            for li, ld in enumerate(lams_k):
+                Wf, bf = rf[ld * scf]; buf = np.empty((len(va_r), 8), np.float32)
+                lib2.csr_matvec8_cpp(_ptr(indptr_k), _ptr(idx_k), _ptr(dat_k), _ptr(va_r), len(va_r), _ptr(Wf), _ptr(bf), _ptr(buf))
+                Hlin_k[va_r, 8*li:8*(li+1)] = buf
+            W0 = np.ascontiguousarray(rf[lams_k[0] * scf][0], np.float32); Bv = len(va_r)
+            fb, e45, o45, e19, o19 = np.empty((Bv, 256), np.float32), np.empty((Bv, 45, 48), np.float32), np.empty((Bv, 45, 32), np.float32), np.empty((Bv, 19, 64), np.float32), np.empty((Bv, 19, 40), np.float32)
+            lib2.extract_dual_29_69_cpp(_ptr(np.ascontiguousarray(seq_tr[va_r])), _ptr(np.ascontiguousarray(rc_tr[va_r])), Bv, L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(m6_k), _ptr(s6_k), _ptr(m7_k), _ptr(s7_k), _ptr(m8_k), _ptr(s8_k), _ptr(remap_k), _ptr(fs_k), _ptr(W0), _ptr(lL_256), _ptr(lM_256), _ptr(lR_256), _ptr(mu_pot_256), 256, _ptr(P_pwm12), _ptr(fb), _ptr(e45), _ptr(o45), _ptr(e19), _ptr(o19))
+            F256_k[va_r] = fb; E45_k[va_r] = e45.astype(np.float16); O45_k[va_r] = o45.astype(np.float16); E19_k[va_r] = e19.astype(np.float16); O19_k[va_r] = o19.astype(np.float16)
+        rall_k = _v2_solve_pcg_multi_lam(lib2, indptr_k, idx_k, dat_k, np.arange(N_tr, dtype=np.int32), D_act_k, Y8_k, pen_k, sorted(lams_k, reverse=True))
+        W16_k, b16_k = np.hstack([rall_k[ld][0] for ld in lams_k]).astype(np.float32), np.concatenate([rall_k[ld][1] for ld in lams_k]).astype(np.float32)
+        wsc_k, wq_k = _v2_quantize_rows_i8(W16_k, keep_frac=0.55, weight_vec=np.sqrt(df_act_k))
+        del idx_k, dat_k
+        os.remove(os.path.join(FIT_CACHE_DIR, "k_idx.bin")); os.remove(os.path.join(FIT_CACHE_DIR, "k_dat.bin"))
+
+        def fit_sc_k(E_s, O_s, dek, dok, Kp, sd_i):
+            Es, Os = E_s[::4].astype(np.float32), O_s[::4].astype(np.float32)
+            mu_e = Es.mean(axis=(0, 1), keepdims=True).astype(np.float32); sd_e = np.maximum(Es.std(axis=(0, 1), keepdims=True), 1e-4).astype(np.float32)
+            sd_o = np.maximum(np.sqrt((Os**2).mean(axis=(0, 1), keepdims=True)), 1e-4).astype(np.float32)
+            Ef = np.clip((Es - mu_e)/sd_e, -5., 5.).reshape(-1, Es.shape[2]); Of = np.clip(Os / sd_o, -5., 5.).reshape(-1, Os.shape[2])
+            ewe, eve = np.linalg.eigh((Ef.T @ Ef).astype(np.float64)/len(Ef) + 0.05*np.eye(Es.shape[2]))
+            te = np.argsort(-ewe)[:dek]; Pe = np.ascontiguousarray(eve[:, te] * ((ewe[te]+0.04)**(-0.30))[None, :], np.float32)
+            ewo, evo = np.linalg.eigh((Of.T @ Of).astype(np.float64)/len(Of) + 0.05*np.eye(Os.shape[2]))
+            to = np.argsort(-ewo)[:dok]; Po = np.ascontiguousarray(evo[:, to] * ((ewo[to]+0.04)**(-0.30))[None, :], np.float32)
+            rng_k = np.random.default_rng(sd_i)
+            act_m = (np.abs(d) > 1.0) | (np.abs(h) > 1.0) | (np.abs(d - Hlin_k[:, 0]) > 1.25)
+            ia, ib = np.where(act_m)[0], np.where(~act_m)[0]
+            sel_s = np.sort(np.concatenate([rng_k.choice(ia, min(18000, len(ia)), replace=False), rng_k.choice(ib, min(4000, len(ib)), replace=False)]))
+            E_sel, O_sel = E_s[sel_s].astype(np.float32), O_s[sel_s].astype(np.float32)
+            top2 = np.argsort(-(E_sel[:, :, 8] + E_sel[:, :, 9] + 0.8*(E_sel[:, :, 16] + E_sel[:, :, 17])), axis=1)[:, :2]
+            rr = np.arange(len(sel_s))[:, None]
+            E_pk = np.clip((E_sel[rr, top2] - mu_e)/sd_e, -5., 5.).reshape(-1, Es.shape[2]) @ Pe
+            O_pk = np.clip(O_sel[rr, top2] / sd_o, -5., 5.).reshape(-1, Os.shape[2]) @ Po
+            C = _v2_euclidean_kmeans(np.vstack([np.hstack([E_pk, O_pk]), np.hstack([E_pk, -O_pk])]), Kp, n_iter=7, seed=sd_i+7).astype(np.float16).astype(np.float32)
+            CET, COT, cn2 = np.ascontiguousarray(C[:, :dek].T, np.float32), np.ascontiguousarray(C[:, dek:].T, np.float32), np.ascontiguousarray((C**2).sum(1), np.float32)
+            med = float(np.median(np.maximum(0.0, ((E_pk[:2048]**2).sum(1)+(O_pk[:2048]**2).sum(1))[:, None] + cn2[None, :] - 2.0*(E_pk[:2048]@CET + O_pk[:2048]@COT))))
+            return mu_e, sd_e, sd_o, Pe, Po, C, CET, COT, cn2, 0.62/max(med, 1.0), 1.90/max(med, 1.0)
+
+        sc45 = fit_sc_k(E45_k, O45_k, 38, 24, 768, 6101); sc19 = fit_sc_k(E19_k, O19_k, 52, 32, 1792, 6202)
+        hlmu_k, hlsd_k = Hlin_k.mean(0, keepdims=True), np.maximum(Hlin_k.std(0, keepdims=True), 1e-5)
+        fmu_k, fsd_k = F256_k.mean(0, keepdims=True), np.maximum(F256_k.std(0, keepdims=True), 1e-4)
+        Hln_k, Fn_k = ((Hlin_k - hlmu_k)/hlsd_k).astype(np.float32), np.clip((F256_k - fmu_k)/fsd_k, -5., 5.).astype(np.float32)
+
+        def b_k2(idx):
+            def evs(E_s, O_s, Wc, Kp, sc, m2w):
+                mu_e, sd_e, sd_o, Pe, Po, _, CET, COT, cn2, g1, g2 = sc
+                B = len(idx); eb, ob = E_s[idx].astype(np.float32), O_s[idx].astype(np.float32)
+                ew = np.ascontiguousarray(np.clip((eb - mu_e)/sd_e, -5., 5.).reshape(B*Wc, eb.shape[2]) @ Pe, np.float32)
+                ow = np.ascontiguousarray(np.clip(ob / sd_o, -5., 5.).reshape(B*Wc, ob.shape[2]) @ Po, np.float32)
+                wn = np.ascontiguousarray((ew**2).sum(1)+(ow**2).sum(1), np.float32); fo = np.empty((B, (2 if m2w else 4)*Kp), np.float32)
+                lib2.pool_oddwin_summit_cpp(_ptr(np.ascontiguousarray(ew@CET)), _ptr(np.ascontiguousarray(ow@COT)), _ptr(wn), _ptr(cn2), B, Wc, Kp, ct.c_float(g1), ct.c_float(g2), m2w, _ptr(fo))
+                return fo
+            return np.ascontiguousarray(np.hstack([Hln_k[idx], Fn_k[idx], evs(E45_k, O45_k, 45, 768, sc45, 1), evs(E19_k, O19_k, 19, 1792, sc19, 0)]), np.float32)
+
+        sub_k = b_k2(np.linspace(0, N_tr-1, 2048, dtype=np.int32))
+        mu0_k, isd0_k = sub_k.mean(0, keepdims=True).astype(np.float32), (np.float32(1.0)/np.sqrt(sub_k.var(0, keepdims=True)+0.008)).astype(np.float32)
+        sbmu_k, sbsd_k = sub_k[:, 16:].mean(0, keepdims=True).astype(np.float32), (sub_k[:, 16:].std(0, keepdims=True)+1e-4).astype(np.float32)
+        Xsub_k = ((b_k2(np.linspace(0, N_tr-1, 8192, dtype=np.int32))[:, 16:] - sbmu_k) / sbsd_k).astype(np.float64)
+        ewz_k, evz_k = _v2_fast_top_eigh((Xsub_k.T @ Xsub_k)/len(Xsub_k) + 0.05*np.eye(Xsub_k.shape[1]), 256, seed=6303)
+        Pz_k = (evz_k * ((ewz_k + 0.04)**(-0.30))[None, :]).astype(np.float16); bz_k = np.zeros(256, np.float32)
+        Y14_k = np.column_stack([d, h, d - 0.55*h, 0.5*(d+h), np.maximum(0., d-0.8), np.maximum(0., h-0.8), np.maximum(0., d-1.9), np.maximum(0., h-1.9), np.minimum(0., d+0.6), np.minimum(0., h+0.6), (d>0.6).astype(np.float32), (h>0.6).astype(np.float32), (d>1.8).astype(np.float32), (h>1.8).astype(np.float32)]).astype(np.float32)
+        Dk2 = 8976; pen2_k = np.ones(Dk2, np.float32); pen2_k[:16] = 0.20; pen2_k[16:272] = 0.55; pen2_k[272 + 2*768 + 3*1792:] = 1.30
+        Gall_k, Gfb_k = np.zeros((Dk2, Dk2), np.float32, order="F"), np.zeros((Dk2, Dk2), np.float32, order="F")
+        Hf_k, sxf_k, syf_k, nsf_k = [], [], [], []; Z_k_tr = np.empty((N_tr, 256), np.float32)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; Gfb_k.fill(0.0); Hf = np.zeros((Dk2, 14), np.float64); sxf = np.zeros(Dk2, np.float64)
+            for a0 in range(0, len(ms), 4096):
+                Xb = b_k2(ms[a0:a0+4096]); Z_k_tr[ms[a0:a0+4096]] = ((Xb[:, 16:] - sbmu_k)/sbsd_k) @ Pz_k.astype(np.float32)
+                np.subtract(Xb, mu0_k, out=Xb); np.multiply(Xb, isd0_k, out=Xb)
+                _v2_blas.ssyrk(alpha=1.0, a=Xb.T, beta=1.0, c=Gfb_k, lower=0, trans=0, overwrite_c=1)
+                Hf += (Y14_k[ms[a0:a0+4096]].T @ Xb).T.astype(np.float64); sxf += Xb.sum(0, dtype=np.float64)
+            Gall_k += Gfb_k; np.save(os.path.join(FIT_CACHE_DIR, f"gk_{fid}.npy"), Gfb_k)
+            Hf_k.append(Hf); sxf_k.append(sxf); syf_k.append(Y14_k[ms].sum(0, dtype=np.float64)); nsf_k.append(len(ms))
+        lams2_k = [16000., 52000.]; oof2_k = np.empty((N_tr, 28), np.float32)
+        Hall_k, sxall_k, syall_k = sum(Hf_k), sum(sxf_k), sum(syf_k)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; np.subtract(Gall_k, np.load(os.path.join(FIT_CACHE_DIR, f"gk_{fid}.npy")), out=Gfb_k); os.remove(os.path.join(FIT_CACHE_DIR, f"gk_{fid}.npy"))
+            mk = _v2_solve_gram_multi(Gfb_k, Hall_k - Hf_k[fid], sxall_k - sxf_k[fid], syall_k - syf_k[fid], N_tr - nsf_k[fid], lams2_k, pen2_k)
+            Wc, bc = np.hstack([mk[l][0] for l in lams2_k]).astype(np.float32), np.concatenate([mk[l][1] for l in lams2_k]).astype(np.float32)
+            for a0 in range(0, len(ms), 4096):
+                oof2_k[ms[a0:a0+4096]] = ((b_k2(ms[a0:a0+4096]) - mu0_k) * isd0_k) @ Wc + bc
+        fm2_k = _v2_solve_gram_multi(Gall_k, Hall_k, sxall_k, syall_k, N_tr, lams2_k, pen2_k); del Gall_k, Gfb_k
+        Wk_r, bk_r = np.hstack([fm2_k[l][0] for l in lams2_k]).astype(np.float32), np.concatenate([fm2_k[l][1] for l in lams2_k]).astype(np.float32)
+        H_k_tr = np.hstack([Hlin_k, oof2_k]).astype(np.float32)
+        nhm_k, nhs_k = nm_st(H_k_tr); nfm_k, nfs_k = nm_st(Fn_k); nzm_k, nzs_k = nm_st(Z_k_tr)
+        pk_k, vr_k = _v2_pack_active_mask(remap_k, V_raw_k)
+        _v2_fast_savez(
+            os.path.join(checkpoint_dir, "hl_v2_eng_k.npz"),
+            P_pwm12=P_pwm12, pack_mask=pk_k, V_raw=vr_k, feat_scale=fs_k.astype(np.float16), w_sc16=wsc_k, w_q16=wq_k, b16=b16_k,
+            hl_mu=hlmu_k, hl_sd=hlsd_k, f_mu=fmu_k, f_sd=fsd_k,
+            mu_e45=sc45[0], sd_e45=sc45[1], sd_o45=sc45[2], Pe45=sc45[3], Po45=sc45[4], C45=sc45[5].astype(np.float16), g45=np.array([sc45[9], sc45[10]], np.float32),
+            mu_e19=sc19[0], sd_e19=sc19[1], sd_o19=sc19[2], Pe19=sc19[3], Po19=sc19[4], C19=sc19[5].astype(np.float16), g19=np.array([sc19[9], sc19[10]], np.float32),
+            sb_mu=sbmu_k, sb_sd=sbsd_k, Pz256=Pz_k, bz256=bz_k,
+            Wk2_eff=(Wk_r * isd0_k.T).astype(np.float16), bk2_eff=(bk_r - (mu0_k * isd0_k) @ Wk_r).ravel().astype(np.float32),
+            norm_H_mu=nhm_k, norm_H_sd=nhs_k, norm_F_mu=nfm_k, norm_F_sd=nfs_k, norm_Z_mu=nzm_k, norm_Z_sd=nzs_k,
+        )
+        np.savez(os.path.join(FIT_CACHE_DIR, "v2_k_oof.npz"), H_tr=np.clip((H_k_tr - nhm_k)/nhs_k, -5., 5.), F_tr=np.clip((Fn_k - nfm_k)/nfs_k, -5., 5.), Z_tr=np.clip((Z_k_tr - nzm_k)/nzs_k, -5., 5.))
+
+    # 4. Fit Engine J -> hl_v2_eng_j.npz
+    if stage in ("all", "j"):
+        m6s_j, s6s_j = _v2_build_pext64_masks(["XXX.XXX", "XXX..XXX", "XXX...XXX", "XXX.....XXX"], True)
+        m6a_j, s6a_j = _v2_build_pext64_masks(["XXXXX.X", "XXXX.XX", "XXXX..XX", "XXX.X.XX"], False)
+        m7s_j, s7s_j = _v2_build_pext64_masks(["XXX.X.XXX", "XX..XXX..XX"], True)
+        m7a_j, s7a_j = _v2_build_pext64_masks(["XXXXXX.X", "XXXXX.XX", "XXXX.XXX", "XXXXX..XX", "XXXX..XXX", "XXXX.X.XX"], False)
+        m8s_j, s8s_j = _v2_build_pext64_masks(["XXXX...XXXX", "XXXX.....XXXX", "XXXX........XXXX", "XXXX..........XXXX", "XXXX.............XXXX", "XXXX................XXXX", "XXXX..................XXXX", "XXXX....................XXXX", "XXXX.......................XXXX", "XXX.X.........X.XXX"], True)
+        m8a_j, s8a_j = _v2_build_pext64_masks(["XXXXX....XXX", "XXXXX........XXX", "XXXXX.............XXX", "XXXXX................XXX", "XXXXX...................XXX", "XXXXX......................XXX"], False)
+        V_raw_j = 1561256; df_j = np.zeros(V_raw_j, np.int32)
+        lib2.hj_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(m6s_j), _ptr(s6s_j), _ptr(m6a_j), _ptr(s6a_j), _ptr(m7s_j), _ptr(s7s_j), _ptr(m7a_j), _ptr(s7a_j), _ptr(m8s_j), _ptr(s8s_j), _ptr(m8a_j), _ptr(s8a_j), 0, _ptr(df_j), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_j)
+        rids_j = np.arange(V_raw_j)
+        keep_j = np.where(rids_j >= 839080, (df_j >= 8) & (df_j <= 2500), np.where(rids_j >= 724392, (df_j >= 10) & (df_j <= 3500), np.where(rids_j >= 699688, (df_j >= 10) & (df_j <= 8000), df_j >= 5)))
+        D_act_j = int(keep_j.sum()); remap_j = np.full(V_raw_j, -1, np.int32); remap_j[keep_j] = np.arange(D_act_j, dtype=np.int32)
+        df_act_j = df_j[keep_j].astype(np.float32); act_j = rids_j[keep_j]
+        fs_j = (0.45 + 0.22 * np.log(float(N_tr) / (df_act_j + 10.0))).astype(np.float16).astype(np.float32)
+        pen_j = np.where(act_j < 43816, 0.70, np.where(act_j < 839080, 1.00, 1.35)).astype(np.float32)
+        rnnz_j = np.zeros(N_tr, np.int32)
+        lib2.hj_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(m6s_j), _ptr(s6s_j), _ptr(m6a_j), _ptr(s6a_j), _ptr(m7s_j), _ptr(s7s_j), _ptr(m7a_j), _ptr(s7a_j), _ptr(m8s_j), _ptr(s8s_j), _ptr(m8a_j), _ptr(s8a_j), 1, _ptr(rnnz_j), _ptr(remap_j), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_j)
+        indptr_j = np.zeros(N_tr + 1, np.int64); np.cumsum(rnnz_j, out=indptr_j[1:])
+        idx_j = np.memmap(os.path.join(FIT_CACHE_DIR, "j_idx.bin"), mode="w+", dtype=np.int32, shape=(int(indptr_j[-1]),))
+        dat_j = np.memmap(os.path.join(FIT_CACHE_DIR, "j_dat.bin"), mode="w+", dtype=np.uint16, shape=(int(indptr_j[-1]),))
+        lib2.hj_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(m6s_j), _ptr(s6s_j), _ptr(m6a_j), _ptr(s6a_j), _ptr(m7s_j), _ptr(s7s_j), _ptr(m7a_j), _ptr(s7a_j), _ptr(m8s_j), _ptr(s8s_j), _ptr(m8a_j), _ptr(s8a_j), 2, ct.c_void_p(0), _ptr(remap_j), _ptr(fs_j), _ptr(indptr_j), _ptr(idx_j), _ptr(dat_j), V_raw_j)
+        Y8_j = np.ascontiguousarray(np.column_stack([d, h, d - 0.55*h, h - 0.45*d, np.maximum(0., d - 1.2), np.maximum(0., h - 1.2), np.minimum(0., d + 0.5), (d > 1.8).astype(np.float32)]), np.float32)
+        lams_j = [0.95, 3.40]; Hlin_j = np.empty((N_tr, 16), np.float32); F256_j = np.empty((N_tr, 256), np.float32)
+        E26_j, O26_j = np.empty((N_tr, 26, 64), np.float16), np.empty((N_tr, 26, 40), np.float16)
+        for fid in range(4):
+            tr_r, va_r = np.where(folds != fid)[0].astype(np.int32), np.where(folds == fid)[0].astype(np.int32)
+            scf = float(len(tr_r)) / float(N_tr)
+            rf = _v2_solve_pcg_multi_lam(lib2, indptr_j, idx_j, dat_j, tr_r, D_act_j, Y8_j, pen_j, sorted([l * scf for l in lams_j], reverse=True))
+            for li, ld in enumerate(lams_j):
+                Wf, bf = rf[ld * scf]; buf = np.empty((len(va_r), 8), np.float32)
+                lib2.csr_matvec8_cpp(_ptr(indptr_j), _ptr(idx_j), _ptr(dat_j), _ptr(va_r), len(va_r), _ptr(Wf), _ptr(bf), _ptr(buf))
+                Hlin_j[va_r, 8*li:8*(li+1)] = buf
+            W0 = np.ascontiguousarray(rf[lams_j[0] * scf][0], np.float32); Bv = len(va_r)
+            fb, eb, ob = np.empty((Bv, 256), np.float32), np.empty((Bv, 26, 64), np.float32), np.empty((Bv, 26, 40), np.float32)
+            lib2.extract_26x49_helical_cpp(_ptr(np.ascontiguousarray(seq_tr[va_r])), _ptr(np.ascontiguousarray(rc_tr[va_r])), Bv, L, _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(m6s_j), _ptr(s6s_j), _ptr(m6a_j), _ptr(s6a_j), _ptr(m7s_j), _ptr(s7s_j), _ptr(m7a_j), _ptr(s7a_j), _ptr(m8s_j), _ptr(s8s_j), _ptr(m8a_j), _ptr(s8a_j), _ptr(remap_j), _ptr(fs_j), _ptr(W0), _ptr(lL_256), _ptr(lM_256), _ptr(lR_256), _ptr(mu_pot_256), 256, _ptr(P_pwm12), _ptr(fb), _ptr(eb), _ptr(ob))
+            F256_j[va_r] = fb; E26_j[va_r] = eb.astype(np.float16); O26_j[va_r] = ob.astype(np.float16)
+        rall_j = _v2_solve_pcg_multi_lam(lib2, indptr_j, idx_j, dat_j, np.arange(N_tr, dtype=np.int32), D_act_j, Y8_j, pen_j, sorted(lams_j, reverse=True))
+        W16_j, b16_j = np.hstack([rall_j[ld][0] for ld in lams_j]).astype(np.float32), np.concatenate([rall_j[ld][1] for ld in lams_j]).astype(np.float32)
+        wsc_j, wq_j = _v2_quantize_rows_i8(W16_j, keep_frac=0.70, weight_vec=np.sqrt(df_act_j))
+        del idx_j, dat_j
+        os.remove(os.path.join(FIT_CACHE_DIR, "j_idx.bin")); os.remove(os.path.join(FIT_CACHE_DIR, "j_dat.bin"))
+
+        Es_j, Os_j = E26_j[::4].astype(np.float32), O26_j[::4].astype(np.float32)
+        mue_j, sde_j = Es_j.mean(axis=(0, 1), keepdims=True).astype(np.float32), np.maximum(Es_j.std(axis=(0, 1), keepdims=True), 1e-4).astype(np.float32)
+        sdo_j = np.maximum(np.sqrt((Os_j**2).mean(axis=(0, 1), keepdims=True)), 1e-4).astype(np.float32)
+        Ef_j = np.clip((Es_j - mue_j)/sde_j, -5., 5.).reshape(-1, 64); Of_j = np.clip(Os_j / sdo_j, -5., 5.).reshape(-1, 40)
+        ewe_j, eve_j = np.linalg.eigh((Ef_j.T @ Ef_j).astype(np.float64)/len(Ef_j) + 0.05*np.eye(64)); t52 = np.argsort(-ewe_j)[:52]; Pe52 = np.ascontiguousarray(eve_j[:, t52]*((ewe_j[t52]+0.04)**(-0.30))[None, :], np.float32)
+        ewo_j, evo_j = np.linalg.eigh((Of_j.T @ Of_j).astype(np.float64)/len(Of_j) + 0.05*np.eye(40)); t32 = np.argsort(-ewo_j)[:32]; Po32 = np.ascontiguousarray(evo_j[:, t32]*((ewo_j[t32]+0.04)**(-0.30))[None, :], np.float32)
+        rng_j = np.random.default_rng(2051)
+        act_m = (np.abs(d) > 1.0) | (np.abs(h) > 1.0) | (np.abs(d - Hlin_j[:, 0]) > 1.25)
+        ia, ib = np.where(act_m)[0], np.where(~act_m)[0]
+        sel_j = np.sort(np.concatenate([rng_j.choice(ia, min(18000, len(ia)), replace=False), rng_j.choice(ib, min(4000, len(ib)), replace=False)]))
+        Esel_j, Osel_j = E26_j[sel_j].astype(np.float32), O26_j[sel_j].astype(np.float32)
+        top2_j = np.argsort(-(Esel_j[:, :, 8] + Esel_j[:, :, 9] + 0.8*(Esel_j[:, :, 16] + Esel_j[:, :, 17]) + 0.6*(Esel_j[:, :, 40] + Esel_j[:, :, 41])), axis=1)[:, :2]
+        rr_j = np.arange(len(sel_j))[:, None]
+        Epk_j = np.clip((Esel_j[rr_j, top2_j] - mue_j)/sde_j, -5., 5.).reshape(-1, 64) @ Pe52
+        Opk_j = np.clip(Osel_j[rr_j, top2_j] / sdo_j, -5., 5.).reshape(-1, 40) @ Po32
+        C2_j = _v2_euclidean_kmeans(np.vstack([np.hstack([Epk_j, Opk_j]), np.hstack([Epk_j, -Opk_j])]), 2176, n_iter=8, seed=5102).astype(np.float16).astype(np.float32)
+        C2_ET, C2_OT, c2_n2 = np.ascontiguousarray(C2_j[:, :52].T, np.float32), np.ascontiguousarray(C2_j[:, 52:].T, np.float32), np.ascontiguousarray((C2_j**2).sum(1), np.float32)
+        med2_j = float(np.median(np.maximum(0.0, ((Epk_j[:2048]**2).sum(1)+(Opk_j[:2048]**2).sum(1))[:, None] + c2_n2[None, :] - 2.0*(Epk_j[:2048]@C2_ET + Opk_j[:2048]@C2_OT))))
+        gj_p = np.array([0.62/max(med2_j, 1.0), 1.90/max(med2_j, 1.0)], np.float32)
+        hlmu_j, hlsd_j = Hlin_j.mean(0, keepdims=True), np.maximum(Hlin_j.std(0, keepdims=True), 1e-5)
+        fmu_j, fsd_j = F256_j.mean(0, keepdims=True), np.maximum(F256_j.std(0, keepdims=True), 1e-4)
+        Hln_j, Fn_j = ((Hlin_j - hlmu_j)/hlsd_j).astype(np.float32), np.clip((F256_j - fmu_j)/fsd_j, -5., 5.).astype(np.float32)
+
+        def b_j2(idx):
+            B = len(idx); eb, ob = E26_j[idx].astype(np.float32), O26_j[idx].astype(np.float32)
+            en = np.ascontiguousarray(((eb[:, :, 8]-mue_j[0,0,8])/sde_j[0,0,8]) + ((eb[:, :, 9]-mue_j[0,0,9])/sde_j[0,0,9]) + 0.5*((eb[:, :, 24]-mue_j[0,0,24])/sde_j[0,0,24]) + 0.5*((eb[:, :, 25]-mue_j[0,0,25])/sde_j[0,0,25]), np.float32)
+            ew = np.ascontiguousarray(np.clip((eb - mue_j)/sde_j, -5., 5.).reshape(B*26, 64) @ Pe52, np.float32)
+            ow = np.ascontiguousarray(np.clip(ob / sdo_j, -5., 5.).reshape(B*26, 40) @ Po32, np.float32)
+            wn = np.ascontiguousarray((ew**2).sum(1)+(ow**2).sum(1), np.float32); f2 = np.empty((B, 4*2176), np.float32); zp = np.empty((B, 52), np.float32)
+            lib2.pool_26x49_summit_cpp(_ptr(ew), _ptr(en), _ptr(np.ascontiguousarray(ew@C2_ET)), _ptr(np.ascontiguousarray(ow@C2_OT)), _ptr(wn), _ptr(c2_n2), B, 52, 2176, ct.c_float(gj_p[0]), ct.c_float(gj_p[1]), _ptr(f2), _ptr(zp))
+            return np.ascontiguousarray(np.hstack([Hln_j[idx], Fn_j[idx], f2]), np.float32), zp
+
+        sub_j, _ = b_j2(np.linspace(0, N_tr-1, 2048, dtype=np.int32))
+        mu0_j, isd0_j = sub_j.mean(0, keepdims=True).astype(np.float32), (np.float32(1.0)/np.sqrt(sub_j.var(0, keepdims=True)+0.008)).astype(np.float32)
+        sbmu_j, sbsd_j = sub_j[:, 16:].mean(0, keepdims=True).astype(np.float32), (sub_j[:, 16:].std(0, keepdims=True)+1e-4).astype(np.float32)
+        Xj_c, zp_c = b_j2(np.linspace(0, N_tr-1, 8192, dtype=np.int32))
+        Xsub_j = np.hstack([(Xj_c[:, 16:] - sbmu_j)/sbsd_j, zp_c]).astype(np.float64)
+        ewz_j, evz_j = _v2_fast_top_eigh((Xsub_j.T @ Xsub_j)/len(Xsub_j) + 0.05*np.eye(Xsub_j.shape[1]), 256, seed=5303)
+        Pz_j = (evz_j * ((ewz_j + 0.04)**(-0.30))[None, :]).astype(np.float16); bz_j = np.zeros(256, np.float32)
+        Y14_j = np.column_stack([d, h, d - 0.55*h, 0.5*(d+h), np.maximum(0., d-0.8), np.maximum(0., h-0.8), np.maximum(0., d-1.9), np.maximum(0., h-1.9), np.minimum(0., d+0.6), np.minimum(0., h+0.6), (d>0.6).astype(np.float32), (h>0.6).astype(np.float32), (d>1.8).astype(np.float32), (h>1.8).astype(np.float32)]).astype(np.float32)
+        Dj2 = 8976; pen2_j = np.ones(Dj2, np.float32); pen2_j[:16] = 0.20; pen2_j[16:272] = 0.55; pen2_j[272 + 3*2176:] = 1.30
+        Gall_j, Gfb_j = np.zeros((Dj2, Dj2), np.float32, order="F"), np.zeros((Dj2, Dj2), np.float32, order="F")
+        Hf_j, sxf_j, syf_j, nsf_j = [], [], [], []; Z_j_tr = np.empty((N_tr, 256), np.float32)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; Gfb_j.fill(0.0); Hf = np.zeros((Dj2, 14), np.float64); sxf = np.zeros(Dj2, np.float64)
+            for a0 in range(0, len(ms), 4096):
+                Xb, zpb = b_j2(ms[a0:a0+4096]); Z_j_tr[ms[a0:a0+4096]] = np.hstack([(Xb[:, 16:] - sbmu_j)/sbsd_j, zpb]) @ Pz_j.astype(np.float32)
+                np.subtract(Xb, mu0_j, out=Xb); np.multiply(Xb, isd0_j, out=Xb)
+                _v2_blas.ssyrk(alpha=1.0, a=Xb.T, beta=1.0, c=Gfb_j, lower=0, trans=0, overwrite_c=1)
+                Hf += (Y14_j[ms[a0:a0+4096]].T @ Xb).T.astype(np.float64); sxf += Xb.sum(0, dtype=np.float64)
+            Gall_j += Gfb_j; np.save(os.path.join(FIT_CACHE_DIR, f"gj_{fid}.npy"), Gfb_j)
+            Hf_j.append(Hf); sxf_j.append(sxf); syf_j.append(Y14_j[ms].sum(0, dtype=np.float64)); nsf_j.append(len(ms))
+        lams2_j = [16000., 52000.]; oof2_j = np.empty((N_tr, 28), np.float32)
+        Hall_j, sxall_j, syall_j = sum(Hf_j), sum(sxf_j), sum(syf_j)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; np.subtract(Gall_j, np.load(os.path.join(FIT_CACHE_DIR, f"gj_{fid}.npy")), out=Gfb_j); os.remove(os.path.join(FIT_CACHE_DIR, f"gj_{fid}.npy"))
+            mk = _v2_solve_gram_multi(Gfb_j, Hall_j - Hf_j[fid], sxall_j - sxf_j[fid], syall_j - syf_j[fid], N_tr - nsf_j[fid], lams2_j, pen2_j)
+            Wc, bc = np.hstack([mk[l][0] for l in lams2_j]).astype(np.float32), np.concatenate([mk[l][1] for l in lams2_j]).astype(np.float32)
+            for a0 in range(0, len(ms), 4096):
+                Xb, _ = b_j2(ms[a0:a0+4096]); oof2_j[ms[a0:a0+4096]] = ((Xb - mu0_j) * isd0_j) @ Wc + bc
+        fm2_j = _v2_solve_gram_multi(Gall_j, Hall_j, sxall_j, syall_j, N_tr, lams2_j, pen2_j); del Gall_j, Gfb_j
+        Wj_r, bj_r = np.hstack([fm2_j[l][0] for l in lams2_j]).astype(np.float32), np.concatenate([fm2_j[l][1] for l in lams2_j]).astype(np.float32)
+        H_j_tr = np.hstack([Hlin_j, oof2_j]).astype(np.float32)
+        nhm_j, nhs_j = nm_st(H_j_tr); nfm_j, nfs_j = nm_st(Fn_j); nzm_j, nzs_j = nm_st(Z_j_tr)
+        pk_j, vr_j = _v2_pack_active_mask(remap_j, V_raw_j)
+        _v2_fast_savez(
+            os.path.join(checkpoint_dir, "hl_v2_eng_j.npz"),
+            P_pwm12=P_pwm12, pack_mask=pk_j, V_raw=vr_j, feat_scale=fs_j.astype(np.float16), w_sc16=wsc_j, w_q16=wq_j, b16=b16_j,
+            hl_mu=hlmu_j, hl_sd=hlsd_j, f_mu=fmu_j, f_sd=fsd_j,
+            mu_e=mue_j, sd_e=sde_j, sd_o=sdo_j, Pe52=Pe52, Po32=Po32, C2=C2_j.astype(np.float16), g2=gj_p,
+            sb_mu=sbmu_j, sb_sd=sbsd_j, Pz256=Pz_j, bz256=bz_j,
+            Wj2_eff=(Wj_r * isd0_j.T).astype(np.float16), bj2_eff=(bj_r - (mu0_j * isd0_j) @ Wj_r).ravel().astype(np.float32),
+            norm_H_mu=nhm_j, norm_H_sd=nhs_j, norm_F_mu=nfm_j, norm_F_sd=nfs_j, norm_Z_mu=nzm_j, norm_Z_sd=nzs_j,
+        )
+        np.savez(os.path.join(FIT_CACHE_DIR, "v2_j_oof.npz"), H_tr=np.clip((H_j_tr - nhm_j)/nhs_j, -5., 5.), F_tr=np.clip((Fn_j - nfm_j)/nfs_j, -5., 5.), Z_tr=np.clip((Z_j_tr - nzm_j)/nzs_j, -5., 5.))
+
+    # 5. Fit Engine F -> hl_v2_eng_f.npz
+    if stage in ("all", "f"):
+        p6_f, s6_f = _v2_build_pext32_masks(["XXX.XXX", "XXX..XXX", "XXX....XXX", "XX..XX..XX"])
+        p7_f, s7_f = _v2_build_pext32_masks(["XXX.X.XXX", "XXX..X..XXX", "XX.XXX.XX", "XX..XXX..XX"])
+        p8_f, s8_f = _v2_build_pext32_masks(["XXXX.XXXX", "XXXX..XXXX", "XXXX....XXXX", "XXXX......XXXX", "XXX..XX..XXX", "XX..XXXX..XX"])
+        V_raw_f = 3240480; df_f = np.zeros(V_raw_f, np.int32)
+        lib2.mg_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(p6_f), _ptr(s6_f), _ptr(p7_f), _ptr(s7_f), _ptr(p8_f), _ptr(s8_f), 0, _ptr(df_f), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_f)
+        rids_f = np.arange(V_raw_f); keep_f = np.where((rids_f >= 896544) & (rids_f < 2993696), df_f >= 10, df_f >= 5)
+        D_act_f = int(keep_f.sum()); remap_f = np.full(V_raw_f, -1, np.int32); remap_f[keep_f] = np.arange(D_act_f, dtype=np.int32)
+        df_act_f = df_f[keep_f].astype(np.float32); act_f = rids_f[keep_f]
+        fs_f = (0.45 + 0.22 * np.log(float(N_tr) / (df_act_f + 10.0))).astype(np.float16).astype(np.float32)
+        pen_f = np.where(act_f < 109600, 0.70, np.where(act_f < 896544, 1.00, 1.35)).astype(np.float32)
+        rnnz_f = np.zeros(N_tr, np.int32)
+        lib2.mg_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(p6_f), _ptr(s6_f), _ptr(p7_f), _ptr(s7_f), _ptr(p8_f), _ptr(s8_f), 1, _ptr(rnnz_f), _ptr(remap_f), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), ct.c_void_p(0), V_raw_f)
+        indptr_f = np.zeros(N_tr + 1, np.int64); np.cumsum(rnnz_f, out=indptr_f[1:])
+        idx_f = np.memmap(os.path.join(FIT_CACHE_DIR, "f_idx.bin"), mode="w+", dtype=np.int32, shape=(int(indptr_f[-1]),))
+        dat_f = np.memmap(os.path.join(FIT_CACHE_DIR, "f_dat.bin"), mode="w+", dtype=np.uint16, shape=(int(indptr_f[-1]),))
+        lib2.mg_build_csr_cpp(_ptr(seq_tr), _ptr(rc_tr), N_tr, L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(p6_f), _ptr(s6_f), _ptr(p7_f), _ptr(s7_f), _ptr(p8_f), _ptr(s8_f), 2, ct.c_void_p(0), _ptr(remap_f), _ptr(fs_f), _ptr(indptr_f), _ptr(idx_f), _ptr(dat_f), V_raw_f)
+        Y8_f = np.ascontiguousarray(np.column_stack([d, h, np.maximum(0., d - 0.9), np.maximum(0., h - 0.9), np.maximum(0., d - 2.1), np.maximum(0., h - 2.1), np.minimum(0., d + 0.7), np.minimum(0., h + 0.7)]), np.float32)
+        lams_f = [0.85, 3.20]; Hlin_f = np.empty((N_tr, 16), np.float32); Xfld_f = np.empty((N_tr, 520), np.float32); S15_f = np.empty((N_tr, 15, 24), np.float32)
+        for fid in range(4):
+            tr_r, va_r = np.where(folds != fid)[0].astype(np.int32), np.where(folds == fid)[0].astype(np.int32)
+            scf = float(len(tr_r)) / float(N_tr)
+            rf = _v2_solve_pcg_multi_lam(lib2, indptr_f, idx_f, dat_f, tr_r, D_act_f, Y8_f, pen_f, sorted([l * scf for l in lams_f], reverse=True))
+            for li, ld in enumerate(lams_f):
+                Wf, bf = rf[ld * scf]; buf = np.empty((len(va_r), 8), np.float32)
+                lib2.csr_matvec8_cpp(_ptr(indptr_f), _ptr(idx_f), _ptr(dat_f), _ptr(va_r), len(va_r), _ptr(Wf), _ptr(bf), _ptr(buf))
+                Hlin_f[va_r, 8*li:8*(li+1)] = buf
+            W0 = np.ascontiguousarray(rf[lams_f[0] * scf][0], np.float32); fb, sb_f = np.empty((len(va_r), 520), np.float32), np.empty((len(va_r), 15, 24), np.float32)
+            lib2.extract_deconv_field_cpp(_ptr(np.ascontiguousarray(seq_tr[va_r])), _ptr(np.ascontiguousarray(rc_tr[va_r])), len(va_r), L, _ptr(c3), _ptr(c4), _ptr(c5), _ptr(c6), _ptr(c7), _ptr(c8), _ptr(c9), _ptr(c10), _ptr(c11), _ptr(p6_f), _ptr(s6_f), _ptr(p7_f), _ptr(s7_f), _ptr(p8_f), _ptr(s8_f), _ptr(remap_f), _ptr(fs_f), _ptr(W0), _ptr(fb), _ptr(sb_f))
+            Xfld_f[va_r] = fb; S15_f[va_r] = sb_f
+        rall_f = _v2_solve_pcg_multi_lam(lib2, indptr_f, idx_f, dat_f, np.arange(N_tr, dtype=np.int32), D_act_f, Y8_f, pen_f, sorted(lams_f, reverse=True))
+        W16_f, b16_f = np.hstack([rall_f[ld][0] for ld in lams_f]).astype(np.float32), np.concatenate([rall_f[ld][1] for ld in lams_f]).astype(np.float32)
+        wsc_f, wq_f = _v2_quantize_rows_i8(W16_f, keep_frac=0.55, weight_vec=np.sqrt(df_act_f))
+        del idx_f, dat_f
+        os.remove(os.path.join(FIT_CACHE_DIR, "f_idx.bin")); os.remove(os.path.join(FIT_CACHE_DIR, "f_dat.bin"))
+
+        muf_f, sdf_f = Xfld_f.mean(0, keepdims=True).astype(np.float32), np.maximum(Xfld_f.std(0, keepdims=True), 1e-4).astype(np.float32)
+        mus_f, sds_f = S15_f.mean(axis=(0, 1), keepdims=True).astype(np.float32), np.maximum(S15_f.std(axis=(0, 1), keepdims=True), 1e-4).astype(np.float32)
+        Fn_f, Sn_f = np.clip((Xfld_f - muf_f)/sdf_f, -5., 5.).astype(np.float32), np.clip((S15_f - mus_f)/sds_f, -5., 5.).astype(np.float32)
+        ew_f, ev_f = np.linalg.eigh((Fn_f[::4].T @ Fn_f[::4]).astype(np.float64)/len(Fn_f[::4]) + 0.05*np.eye(520))
+        tf72 = np.argsort(-ew_f)[:72]; P_f72 = np.ascontiguousarray(ev_f[:, tf72] * ((ew_f[tf72]+0.04)**(-0.32))[None, :], np.float32)
+        E15_f = np.concatenate([(Sn_f[:, :7, :] + Sn_f[:, 14:7:-1, :]) * s2, Sn_f[:, 7:8, :]], axis=1).reshape(N_tr, 192)
+        O_f = np.ascontiguousarray(((Sn_f[:, 14:7:-1, :] - Sn_f[:, :7, :]) * s2).reshape(N_tr, 168), np.float32)
+        E_f = np.ascontiguousarray(np.hstack([E15_f, Fn_f @ P_f72]), np.float32)
+        Cf2 = _v2_euclidean_kmeans(np.vstack([np.hstack([E_f[::4], O_f[::4]]), np.hstack([E_f[::4], -O_f[::4]])]), 6144, n_iter=8, seed=919).astype(np.float16).astype(np.float32)
+        Cf_ET, Cf_OT, cf_n2 = np.ascontiguousarray(Cf2[:, :264].T, np.float32), np.ascontiguousarray(Cf2[:, 264:].T, np.float32), np.ascontiguousarray((Cf2**2).sum(1), np.float32)
+        med_f = float(np.median(np.maximum(0.0, ((E_f[:2048]**2).sum(1)+(O_f[:2048]**2).sum(1))[:, None] + cf_n2[None, :] - 2.0*(E_f[:2048]@Cf_ET + O_f[:2048]@Cf_OT))))
+        gf_p = np.array([0.60/max(med_f, 1.0), 1.85/max(med_f, 1.0), 1.20/max(med_f, 1.0)], np.float32)
+        Hlmu_f, Hlsd_f = Hlin_f.mean(0, keepdims=True), np.maximum(Hlin_f.std(0, keepdims=True), 1e-5)
+        Hln_f = ((Hlin_f - Hlmu_f)/Hlsd_f).astype(np.float32)
+
+        def b_f2(idx):
+            eb, ob = E_f[idx], O_f[idx]; xn2 = np.ascontiguousarray((eb**2).sum(1)+(ob**2).sum(1), np.float32); xk = np.empty((len(idx), 6144), np.float32)
+            lib2.eval_z2_dense_krr_cpp(_ptr(np.ascontiguousarray(eb@Cf_ET)), _ptr(np.ascontiguousarray(ob@Cf_OT)), _ptr(xn2), _ptr(cf_n2), len(idx), 6144, ct.c_float(gf_p[0]), ct.c_float(gf_p[1]), ct.c_float(gf_p[2]), _ptr(xk))
+            return np.hstack([Hln_f[idx], Fn_f[idx], xk])
+
+        xb0 = b_f2(np.arange(2048)); mu2_f, isd2_f = xb0.mean(0, keepdims=True).astype(np.float32), (np.float32(1.0)/np.sqrt(xb0.var(0, keepdims=True)+0.008)).astype(np.float32)
+        Df2 = 6680; pen2_f = np.ones(Df2, np.float32); pen2_f[:16] = 0.15; pen2_f[16:536] = 0.55
+        Gall_f, Gfb_f = np.zeros((Df2, Df2), np.float32, order="F"), np.zeros((Df2, Df2), np.float32, order="F")
+        Hf_f, sxf_f, syf_f, nsf_f = [], [], [], []
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; Gfb_f.fill(0.0); Hf = np.zeros((Df2, 8), np.float64); sxf = np.zeros(Df2, np.float64)
+            for a0 in range(0, len(ms), 4096):
+                Xb = b_f2(ms[a0:a0+4096]); np.subtract(Xb, mu2_f, out=Xb); np.multiply(Xb, isd2_f, out=Xb)
+                _v2_blas.ssyrk(alpha=1.0, a=Xb.T, beta=1.0, c=Gfb_f, lower=0, trans=0, overwrite_c=1)
+                Hf += (Y8_f[ms[a0:a0+4096]].T @ Xb).T.astype(np.float64); sxf += Xb.sum(0, dtype=np.float64)
+            Gall_f += Gfb_f; np.save(os.path.join(FIT_CACHE_DIR, f"gf_{fid}.npy"), Gfb_f)
+            Hf_f.append(Hf); sxf_f.append(sxf); syf_f.append(Y8_f[ms].sum(0, dtype=np.float64)); nsf_f.append(len(ms))
+        lams2_f = [4500., 15000., 45000.]; oof2_f = np.empty((N_tr, 24), np.float32)
+        Hall_f, sxall_f, syall_f = sum(Hf_f), sum(sxf_f), sum(syf_f)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; np.subtract(Gall_f, np.load(os.path.join(FIT_CACHE_DIR, f"gf_{fid}.npy")), out=Gfb_f); os.remove(os.path.join(FIT_CACHE_DIR, f"gf_{fid}.npy"))
+            mk = _v2_solve_gram_multi(Gfb_f, Hall_f - Hf_f[fid], sxall_f - sxf_f[fid], syall_f - syf_f[fid], N_tr - nsf_f[fid], lams2_f, pen2_f)
+            Wc, bc = np.hstack([mk[l][0] for l in lams2_f]).astype(np.float32), np.concatenate([mk[l][1] for l in lams2_f]).astype(np.float32)
+            for a0 in range(0, len(ms), 4096):
+                oof2_f[ms[a0:a0+4096]] = ((b_f2(ms[a0:a0+4096]) - mu2_f) * isd2_f) @ Wc + bc
+        fm2_f = _v2_solve_gram_multi(Gall_f, Hall_f, sxall_f, syall_f, N_tr, lams2_f, pen2_f); del Gall_f, Gfb_f
+        Wf_r, bf_r = np.hstack([fm2_f[l][0] for l in lams2_f]).astype(np.float32), np.concatenate([fm2_f[l][1] for l in lams2_f]).astype(np.float32)
+        H_f_tr = np.hstack([Hlin_f, oof2_f]).astype(np.float32); Z_f_tr = np.hstack([Fn_f, E15_f]).astype(np.float32)
+        nhm_f, nhs_f = nm_st(H_f_tr); nzm_f, nzs_f = nm_st(Z_f_tr)
+        pk_f, vr_f = _v2_pack_active_mask(remap_f, V_raw_f)
+        _v2_fast_savez(
+            os.path.join(checkpoint_dir, "hl_v2_eng_f.npz"),
+            pack_mask=pk_f, V_raw=vr_f, feat_scale=fs_f.astype(np.float16), w_sc16=wsc_f, w_q16=wq_f, b16=b16_f,
+            H_l_mu=Hlmu_f, H_l_sd=Hlsd_f, mu_f=muf_f, sd_f=sdf_f, mu_s=mus_f, sd_s=sds_f, P_f72=P_f72,
+            C_f2=Cf2.astype(np.float16), g_params=gf_p,
+            Wf2_eff=(Wf_r * isd2_f.T).astype(np.float16), bf2_eff=(bf_r - (mu2_f * isd2_f) @ Wf_r).ravel().astype(np.float32),
+            norm_H_mu=nhm_f, norm_H_sd=nhs_f, norm_Z_mu=nzm_f, norm_Z_sd=nzs_f,
+        )
+        np.savez(os.path.join(FIT_CACHE_DIR, "v2_f_oof.npz"), H_tr=np.clip((H_f_tr - nhm_f)/nhs_f, -5., 5.), Z_tr=np.clip((Z_f_tr - nzm_f)/nzs_f, -5., 5.))
+
+    # 6. Fit Engine B -> hl_v2_eng_b.npz
+    if stage in ("all", "b"):
+        Y8_b = np.column_stack([d, h, np.maximum(0., d - 1.2), np.maximum(0., h - 1.2), np.maximum(0., d - 2.4), np.minimum(0., d + 0.8), np.minimum(0., h + 0.8), d - 0.55 * h]).astype(np.float32)
+        ks_b = [6, 7, 8, 9, 10, 11]
+        cnt_f = {fid: {k: np.zeros(4**k, np.float32) for k in ks_b} for fid in range(4)}
+        sum_f = {fid: {k: np.zeros((4**k, 8), np.float32) for k in ks_b} for fid in range(4)}
+        for fid in range(4):
+            mf = (folds == fid); cf_i, sf_i = cnt_f[fid], sum_f[fid]
+            lib2.accum_k6_to_11_wide_cpp(_ptr(np.ascontiguousarray(seq_tr[mf])), _ptr(np.ascontiguousarray(rc_tr[mf])), int(mf.sum()), L, _ptr(np.ascontiguousarray(Y8_b[mf])), _ptr(cf_i[6]), _ptr(sf_i[6]), _ptr(cf_i[7]), _ptr(sf_i[7]), _ptr(cf_i[8]), _ptr(sf_i[8]), _ptr(cf_i[9]), _ptr(sf_i[9]), _ptr(cf_i[10]), _ptr(sf_i[10]), _ptr(cf_i[11]), _ptr(sf_i[11]))
+        cnt_a = {k: sum(cnt_f[fid][k] for fid in range(4)) for k in ks_b}
+        sum_a = {k: sum(sum_f[fid][k] for fid in range(4)) for k in ks_b}
+        lLb, lMb, lRb, rlb, Mb_p = _v2_discover_wide_256_trinuc_pwms(lib2, seq_tr, rc_tr, y_tr, 256)
+        lLb = np.ascontiguousarray(lLb.astype(np.float16).astype(np.float32))
+        lMb = np.ascontiguousarray(lMb.astype(np.float16).astype(np.float32))
+        lRb = np.ascontiguousarray(lRb.astype(np.float16).astype(np.float32))
+        u29_p = os.path.join(FIT_CACHE_DIR, "u29_tr.npy")
+        U29_m = np.lib.format.open_memmap(u29_p, mode="w+", dtype=np.float16, shape=(N_tr, 29, 320))
+        Fkmd_tr = np.empty((N_tr, 720), np.float32); u_buf = np.empty((4096, 29, 320), np.float32)
+        for fid in range(4):
+            m_in = (folds != fid); mu8f, sd8f = Y8_b[m_in].mean(0).astype(np.float32), (Y8_b[m_in].std(0) + 1e-6).astype(np.float32)
+            cdf = {k: cnt_a[k] - cnt_f[fid][k] for k in ks_b}
+            tabs_f = _v2_build_eb_diffused_tables(cdf, {k: (sum_a[k] - sum_f[fid][k]) - cdf[k][:, None]*mu8f[None, :] for k in ks_b}, sd8f)
+            ms = np.where(folds == fid)[0]
+            for a0 in range(0, len(ms), 4096):
+                idx = ms[a0:a0+4096]; B = len(idx); ub = u_buf[:B]; fb = np.empty((B, 720), np.float32)
+                lib2.extract_u29_and_kmd_cpp(_ptr(np.ascontiguousarray(seq_tr[idx])), _ptr(np.ascontiguousarray(rc_tr[idx])), B, L, _ptr(lLb), _ptr(lMb), _ptr(lRb), _ptr(rlb), Mb_p, _ptr(tabs_f[6]), _ptr(tabs_f[7]), _ptr(tabs_f[8]), _ptr(tabs_f[9]), _ptr(tabs_f[10]), _ptr(tabs_f[11]), _ptr(ub), _ptr(fb))
+                U29_m[idx] = ub; Fkmd_tr[idx] = fb
+        mu8a, sd8a = Y8_b.mean(0).astype(np.float32), (Y8_b.std(0) + 1e-6).astype(np.float32)
+        tabs_r = _v2_build_eb_diffused_tables(cnt_a, {k: sum_a[k] - cnt_a[k][:, None]*mu8a[None, :] for k in ks_b}, sd8a)
+        tab_save = {}
+        for k in ks_b:
+            cm_k, n_can = _v2_canon_map_vec(k, False); f_i = np.zeros(n_can, np.int32); f_i[cm_k] = np.arange(4**k, dtype=np.int32)
+            kf = 0.55 if k == 11 else (0.75 if k == 10 else 1.0)
+            sck, q8k = _v2_quantize_rows_i8(tabs_r[k][f_i], keep_frac=kf, weight_vec=np.sqrt(cnt_a[k][f_i] + 1.0))
+            tab_save[f"tab{k}_sc"], tab_save[f"tab{k}_q8"] = sck, q8k
+        del cnt_f, sum_f, cnt_a, sum_a, tabs_r, u_buf
+
+        gw320 = np.ones((1, 320), np.float32); gw320[0, :256] = 0.55; gw320[0, 256:296] = 2.15; gw320[0, 296:320] = 1.65
+        sub_u = U29_m[::6].astype(np.float32)
+        mu_u, sd_u = sub_u.mean(axis=(0, 1), keepdims=True).astype(np.float32), np.maximum(sub_u.std(axis=(0, 1), keepdims=True), 0.04).astype(np.float32)
+        Un_s3 = np.clip((sub_u - mu_u)/sd_u, -5., 5.); Uw_fl = (Un_s3 * gw320[None, :, :]).reshape(-1, 320)
+        ew_u, ev_u = np.linalg.eigh((Uw_fl.T @ Uw_fl).astype(np.float64)/len(Uw_fl)); top_u = np.argsort(-ew_u)[:96]
+        P_u96 = np.ascontiguousarray(gw320.T * (ev_u[:, top_u]*((ew_u[top_u]+0.06)**(-0.34))[None, :]).astype(np.float32), np.float32)
+        Um_s = (Un_s3 @ P_u96).astype(np.float32)
+        fe15_s = _v2_pool_fe15(Un_s3).reshape(-1, 64); mu_fe15 = fe15_s.mean(0, keepdims=True).astype(np.float32)
+        ew_fe, ev_fe = np.linalg.eigh(((fe15_s - mu_fe15).T @ (fe15_s - mu_fe15)).astype(np.float64)/len(fe15_s)); t_fe = np.argsort(-ew_fe)[:24]
+        P_fe24 = np.ascontiguousarray(ev_fe[:, t_fe]*((ew_fe[t_fe]+0.03)**(-0.30))[None, :], np.float32) * np.float32(1.25)
+        fe15_sc = ((fe15_s - mu_fe15) @ P_fe24).reshape(len(Un_s3), 15, 24).astype(np.float32)
+        Ms = len(Um_s) * 15; Em_s, Om_s, nm_s = np.empty((Ms, 288), np.float32), np.empty((Ms, 192), np.float32), np.empty(Ms, np.float32)
+        lib2.build_eo_patches5_29to15_cpp(_ptr(Um_s), len(Um_s), 96, _ptr(Em_s), _ptr(Om_s), _ptr(nm_s))
+        C_meso = _v2_spherical_kmeans(np.vstack([np.hstack([Em_s[::2], Om_s[::2]]), np.hstack([Em_s[1::2], -Om_s[1::2]])]), 768, n_iter=8, seed=555).astype(np.float16).astype(np.float32)
+        Cm_ET, Cm_OT = np.ascontiguousarray(C_meso[:, :288].T, np.float32), np.ascontiguousarray(C_meso[:, 288:].T, np.float32)
+        S15_s = np.empty((Ms//15, 15, 768), np.float32)
+        lib2.eval_dual_ckn_cpp(_ptr(np.ascontiguousarray(Em_s@Cm_ET)), _ptr(np.ascontiguousarray(Om_s@Cm_OT)), _ptr(nm_s), Ms, 768, ct.c_float(3.2), ct.c_float(6.2), _ptr(S15_s))
+        X15_fl = S15_s.reshape(-1, 768); mu15 = X15_fl.mean(0, keepdims=True).astype(np.float32)
+        ew15, ev15 = np.linalg.eigh(((X15_fl - mu15).T @ (X15_fl - mu15)).astype(np.float64)/len(X15_fl)); t15 = np.argsort(-ew15)[:64]
+        P15_c = np.ascontiguousarray(ev15[:, t15]*((ew15[t15]+0.04)**(-0.36))[None, :], np.float32)
+        S15_sc = np.concatenate([((S15_s - mu15) @ P15_c).astype(np.float32), fe15_sc], axis=2)
+        fk_mu, fk_sd = Fkmd_tr.mean(0, keepdims=True).astype(np.float32), np.maximum(Fkmd_tr.std(0, keepdims=True), 1e-4).astype(np.float32)
+        Fkn_s = np.clip((Fkmd_tr[::6] - fk_mu)/fk_sd, -5., 5.)
+        ewf, evf = np.linalg.eigh((Fkn_s.T @ Fkn_s).astype(np.float64)/len(Fkn_s)); tf96 = np.argsort(-ewf)[:96]
+        P_fk96 = np.ascontiguousarray(evf[:, tf96]*((ewf[tf96]+0.04)**(-0.35))[None, :], np.float32)
+        E4_s = np.ascontiguousarray(np.hstack([np.concatenate([(S15_sc[:, :7, :] + S15_sc[:, 14:7:-1, :]) * s2, S15_sc[:, 7:8, :]], axis=1).reshape(len(S15_sc), 8*88), Fkn_s @ P_fk96]), np.float32)
+        O4_s = np.ascontiguousarray(((S15_sc[:, 14:7:-1, :] - S15_sc[:, :7, :]) * s2).reshape(len(S15_sc), 7*88), np.float32)
+        C4_b = _v2_euclidean_kmeans(np.vstack([np.hstack([E4_s, O4_s]), np.hstack([E4_s, -O4_s])]), 8192, n_iter=8, seed=777).astype(np.float16).astype(np.float32)
+        C4_ET, C4_OT, c4_n2 = np.ascontiguousarray(C4_b[:, :800].T, np.float32), np.ascontiguousarray(C4_b[:, 800:].T, np.float32), np.ascontiguousarray((C4_b**2).sum(1), np.float32)
+        med_b = float(np.median(np.maximum(0.0, ((E4_s[:2048]**2).sum(1)+(O4_s[:2048]**2).sum(1))[:, None] + c4_n2[None, :] - 2.0*(E4_s[:2048]@C4_ET + O4_s[:2048]@C4_OT))))
+        gb_p = np.array([0.65/max(med_b, 1.0), 1.90/max(med_b, 1.0), 1.15/max(med_b, 1.0)], np.float32)
+
+        def map_b(u29_i, fk_i):
+            B = len(u29_i); Un = np.ascontiguousarray(np.clip((u29_i.astype(np.float32) - mu_u)/sd_u, -5., 5.), np.float32); fkn = np.ascontiguousarray(np.clip((fk_i - fk_mu)/fk_sd, -5., 5.), np.float32)
+            Um = np.ascontiguousarray(Un @ P_u96, np.float32); Em, Om, nm = np.empty((B*15, 288), np.float32), np.empty((B*15, 192), np.float32), np.empty(B*15, np.float32)
+            lib2.build_eo_patches5_29to15_cpp(_ptr(Um), B, 96, _ptr(Em), _ptr(Om), _ptr(nm)); S15 = np.empty((B, 15, 768), np.float32)
+            lib2.eval_dual_ckn_cpp(_ptr(np.ascontiguousarray(Em@Cm_ET)), _ptr(np.ascontiguousarray(Om@Cm_OT)), _ptr(nm), B*15, 768, ct.c_float(3.2), ct.c_float(6.2), _ptr(S15))
+            ro29, ro15 = np.empty((B, 1920), np.float32), np.empty((B, 4608), np.float32)
+            lib2.readout_palindrome_map_cpp(_ptr(Un), B, 29, 320, 3, _ptr(ro29)); lib2.readout_palindrome_map_cpp(_ptr(S15), B, 15, 768, 3, _ptr(ro15))
+            S15_cb = np.concatenate([((S15 - mu15) @ P15_c).astype(np.float32), ((_v2_pool_fe15(Un) - mu_fe15) @ P_fe24).astype(np.float32)], axis=2)
+            E4 = np.ascontiguousarray(np.hstack([np.concatenate([(S15_cb[:, :7, :] + S15_cb[:, 14:7:-1, :]) * s2, S15_cb[:, 7:8, :]], axis=1).reshape(B, 8*88), fkn @ P_fk96]), np.float32)
+            O4 = np.ascontiguousarray(((S15_cb[:, 14:7:-1, :] - S15_cb[:, :7, :]) * s2).reshape(B, 7*88), np.float32)
+            xn2 = np.ascontiguousarray((E4**2).sum(1)+(O4**2).sum(1), np.float32); Xk4 = np.empty((B, 8192), np.float32)
+            lib2.eval_z2_dense_krr_cpp(_ptr(np.ascontiguousarray(E4@C4_ET)), _ptr(np.ascontiguousarray(O4@C4_OT)), _ptr(xn2), _ptr(c4_n2), B, 8192, ct.c_float(gb_p[0]), ct.c_float(gb_p[1]), ct.c_float(gb_p[2]), _ptr(Xk4))
+            return np.hstack([fkn, ro29, ro15]), Xk4, np.hstack([ro29[:, :320], E4[:, :256]]).astype(np.float32)
+
+        ros, k4s, _ = map_b(U29_m[:2048], Fkmd_tr[:2048])
+        mu_ro, isd_ro = ros.mean(0, keepdims=True).astype(np.float32), (np.float32(1.0)/np.sqrt(ros.var(0, keepdims=True)+0.01)).astype(np.float32)
+        mu_k4, isd_k4 = k4s.mean(0, keepdims=True).astype(np.float32), (np.float32(1.0)/np.sqrt(k4s.var(0, keepdims=True)+0.005)).astype(np.float32)
+        Y10_b = np.column_stack([d, h, np.maximum(0., d-0.8), np.maximum(0., h-0.8), np.maximum(0., d-2.0), np.maximum(0., h-2.0), np.minimum(0., d+0.6), np.minimum(0., h+0.6), d-0.55*h, 0.5*(d+h)]).astype(np.float32)
+        Dro = 7248
+        Gro_a, Gro_f = np.zeros((Dro, Dro), np.float32, order="F"), np.zeros((Dro, Dro), np.float32, order="F")
+        Gk4_a, Gk4_f = np.zeros((8192, 8192), np.float32, order="F"), np.zeros((8192, 8192), np.float32, order="F")
+        Hro_l, sxro_l, Hk4_l, sxk4_l, sy_b_l, ns_b_l = [], [], [], [], [], []; Z_b_tr = np.empty((N_tr, 576), np.float32)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]; Gro_f.fill(0.0); Gk4_f.fill(0.0)
+            Hro, sxro = np.zeros((Dro, 10), np.float64), np.zeros(Dro, np.float64)
+            Hk4, sxk4 = np.zeros((8192, 10), np.float64), np.zeros(8192, np.float64)
+            for a0 in range(0, len(ms), 4096):
+                rob, k4b, zb = map_b(U29_m[ms[a0:a0+4096]], Fkmd_tr[ms[a0:a0+4096]]); Z_b_tr[ms[a0:a0+4096]] = zb
+                np.subtract(rob, mu_ro, out=rob); np.multiply(rob, isd_ro, out=rob)
+                np.subtract(k4b, mu_k4, out=k4b); np.multiply(k4b, isd_k4, out=k4b)
+                _v2_blas.ssyrk(alpha=1.0, a=rob.T, beta=1.0, c=Gro_f, lower=0, trans=0, overwrite_c=1)
+                _v2_blas.ssyrk(alpha=1.0, a=k4b.T, beta=1.0, c=Gk4_f, lower=0, trans=0, overwrite_c=1)
+                Hro += (Y10_b[ms[a0:a0+4096]].T @ rob).T.astype(np.float64); sxro += rob.sum(0, dtype=np.float64)
+                Hk4 += (Y10_b[ms[a0:a0+4096]].T @ k4b).T.astype(np.float64); sxk4 += k4b.sum(0, dtype=np.float64)
+            Gro_a += Gro_f; Gk4_a += Gk4_f
+            np.save(os.path.join(FIT_CACHE_DIR, f"gro_{fid}.npy"), Gro_f); np.save(os.path.join(FIT_CACHE_DIR, f"gk4_{fid}.npy"), Gk4_f)
+            Hro_l.append(Hro); sxro_l.append(sxro); Hk4_l.append(Hk4); sxk4_l.append(sxk4); sy_b_l.append(Y10_b[ms].sum(0, dtype=np.float64)); ns_b_l.append(len(ms))
+        lams_ro, lams_k4 = [5000., 16000., 48000.], [4000., 14000., 42000.]
+        H_b_tr = np.empty((N_tr, 60), np.float32)
+        Hro_a, sxro_a, Hk4_a, sxk4_a, sy_ba = sum(Hro_l), sum(sxro_l), sum(Hk4_l), sum(sxk4_l), sum(sy_b_l)
+        for fid in range(4):
+            ms = np.where(folds == fid)[0]
+            np.subtract(Gro_a, np.load(os.path.join(FIT_CACHE_DIR, f"gro_{fid}.npy")), out=Gro_f); os.remove(os.path.join(FIT_CACHE_DIR, f"gro_{fid}.npy"))
+            np.subtract(Gk4_a, np.load(os.path.join(FIT_CACHE_DIR, f"gk4_{fid}.npy")), out=Gk4_f); os.remove(os.path.join(FIT_CACHE_DIR, f"gk4_{fid}.npy"))
+            mro = _v2_solve_gram_multi(Gro_f, Hro_a - Hro_l[fid], sxro_a - sxro_l[fid], sy_ba - sy_b_l[fid], N_tr - ns_b_l[fid], lams_ro, np.ones(Dro, np.float32))
+            mk4 = _v2_solve_gram_multi(Gk4_f, Hk4_a - Hk4_l[fid], sxk4_a - sxk4_l[fid], sy_ba - sy_b_l[fid], N_tr - ns_b_l[fid], lams_k4, np.ones(8192, np.float32))
+            Wro, bro = np.hstack([mro[l][0] for l in lams_ro]).astype(np.float32), np.concatenate([mro[l][1] for l in lams_ro]).astype(np.float32)
+            Wk4, bk4 = np.hstack([mk4[l][0] for l in lams_k4]).astype(np.float32), np.concatenate([mk4[l][1] for l in lams_k4]).astype(np.float32)
+            for a0 in range(0, len(ms), 4096):
+                rob, k4b, _ = map_b(U29_m[ms[a0:a0+4096]], Fkmd_tr[ms[a0:a0+4096]])
+                H_b_tr[ms[a0:a0+4096], :30] = ((rob - mu_ro)*isd_ro) @ Wro + bro
+                H_b_tr[ms[a0:a0+4096], 30:] = ((k4b - mu_k4)*isd_k4) @ Wk4 + bk4
+        del U29_m, Gro_f, Gk4_f; os.remove(u29_p)
+        fm_ro = _v2_solve_gram_multi(Gro_a, Hro_a, sxro_a, sy_ba, N_tr, lams_ro, np.ones(Dro, np.float32)); del Gro_a
+        fm_k4 = _v2_solve_gram_multi(Gk4_a, Hk4_a, sxk4_a, sy_ba, N_tr, lams_k4, np.ones(8192, np.float32)); del Gk4_a
+        W1_r, b1_r = np.hstack([fm_ro[l][0] for l in lams_ro]).astype(np.float32), np.concatenate([fm_ro[l][1] for l in lams_ro]).astype(np.float32)
+        W2_r, b2_r = np.hstack([fm_k4[l][0] for l in lams_k4]).astype(np.float32), np.concatenate([fm_k4[l][1] for l in lams_k4]).astype(np.float32)
+        nhm_b, nhs_b = nm_st(H_b_tr); nfm_b, nfs_b = nm_st(Fkmd_tr); nzm_b, nzs_b = nm_st(Z_b_tr)
+        _v2_fast_savez(
+            os.path.join(checkpoint_dir, "hl_v2_eng_b.npz"),
+            lL=lLb.astype(np.float16), lM256=lMb.astype(np.float16), lR=lRb.astype(np.float16), roles=rlb,
+            mu_u=mu_u, sd_u=sd_u, P_u96=P_u96, mu_fe15=mu_fe15, P_fe24=P_fe24,
+            C_meso=C_meso.astype(np.float16), mu15=mu15, P15_c=P15_c, fk_mu=fk_mu, fk_sd=fk_sd, P_fk96=P_fk96,
+            C4=C4_b.astype(np.float16), g_params=gb_p,
+            W1_eff=(W1_r * isd_ro.T).astype(np.float16), b1_eff=(b1_r - (mu_ro * isd_ro) @ W1_r).ravel().astype(np.float32),
+            W2_eff=(W2_r * isd_k4.T).astype(np.float16), b2_eff=(b2_r - (mu_k4 * isd_k4) @ W2_r).ravel().astype(np.float32),
+            Az_e4=np.eye(256, dtype=np.float16), bz_e4=np.zeros(256, np.float32),
+            norm_H_mu=nhm_b, norm_H_sd=nhs_b, norm_F_mu=nfm_b, norm_F_sd=nfs_b, norm_Z_mu=nzm_b, norm_Z_sd=nzs_b,
+            **tab_save,
+        )
+        np.savez(os.path.join(FIT_CACHE_DIR, "v2_b_oof.npz"), H_tr=np.clip((H_b_tr - nhm_b)/nhs_b, -5., 5.), F_tr=np.clip((Fkmd_tr - nfm_b)/nfs_b, -5., 5.), Z_tr=np.clip((Z_b_tr - nzm_b)/nzs_b, -5., 5.))
+
+    # 7. Fit Stage 4+5 Core6 RKHS + Simplex + Veto + Dual-Res Homology
+    if stage in ("all", "stage4"):
+        zb0 = np.load(os.path.join(FIT_CACHE_DIR, "v2_base_oof.npz"))
+        zk0 = np.load(os.path.join(FIT_CACHE_DIR, "v2_k_oof.npz"))
+        zj0 = np.load(os.path.join(FIT_CACHE_DIR, "v2_j_oof.npz"))
+        zf0 = np.load(os.path.join(FIT_CACHE_DIR, "v2_f_oof.npz"))
+        zbp0 = np.load(os.path.join(FIT_CACHE_DIR, "v2_b_oof.npz"))
+        zg0 = np.load(os.path.join(FIT_CACHE_DIR, "v2_g_oof.npz"))
+        Cn_tr, e9a_tr = zb0["Cn_tr"], zb0["e9a_tr"]
+        H_tr = np.hstack([Cn_tr[:, :104], zk0["H_tr"], zj0["H_tr"], zf0["H_tr"], zbp0["H_tr"], zg0["H_tr"]])
+        H_lim = H_tr.shape[1]
+        M_tr = np.ascontiguousarray(np.hstack([H_tr, zk0["F_tr"], zk0["Z_tr"], zj0["F_tr"], zj0["Z_tr"], zf0["Z_tr"], zbp0["F_tr"], zbp0["Z_tr"], zg0["Z_tr"], Cn_tr[:, 104:]]), np.float32)
+        D_tot = M_tr.shape[1]
+        Gm_all = np.zeros((D_tot, D_tot), np.float64); Gm_folds = []
+        for fid in range(4):
+            Mb = np.ascontiguousarray(M_tr[folds == fid], np.float32)
+            Gfu = _v2_blas.ssyrk(alpha=1.0, a=Mb.T, lower=0, trans=0).astype(np.float64)
+            Gf = Gfu + np.triu(Gfu, 1).T; Gm_folds.append(Gf); Gm_all += Gf
+
+        Xa_t = np.hstack([M_tr[:, :H_lim], np.ones((N_tr, 1), np.float32)]).astype(np.float64)
+        eye_a = np.eye(H_lim + 1); eye_a[-1, -1] = 0.0
+        anch_lams = [600.0, 2200.0, 7500.0]; anch_oofs = {lm: np.empty((N_tr, 2), np.float32) for lm in anch_lams}
+        for fid in range(4):
+            mf = (folds == fid); Ga = Xa_t[~mf].T @ Xa_t[~mf]; Ha = Xa_t[~mf].T @ y_tr[~mf].astype(np.float64)
+            for lm in anch_lams: anch_oofs[lm][mf] = (Xa_t[mf] @ solve(Ga + lm * eye_a, Ha, assume_a="pos")).astype(np.float32)
+        best_la = [max(anch_lams, key=lambda lm: pearsonr(anch_oofs[lm][:, c], y_tr[:, c])[0]) for c in range(2)]
+        p_anch_tr = np.column_stack([anch_oofs[best_la[0]][:, 0], anch_oofs[best_la[1]][:, 1]]).astype(np.float32)
+        Ga_all, Ha_all = Xa_t.T @ Xa_t, Xa_t.T @ y_tr.astype(np.float64)
+        Wa_anch = np.column_stack([solve(Ga_all + best_la[0]*eye_a, Ha_all[:, 0], assume_a="pos"), solve(Ga_all + best_la[1]*eye_a, Ha_all[:, 1], assume_a="pos")]).astype(np.float32)
+
+        yd_c, yh_c = (d - d.mean())/(d.std()+1e-6), (h - h.mean())/(h.std()+1e-6)
+        rd_c = d - p_anch_tr[:, 0]; rd_c = (rd_c - rd_c.mean())/(rd_c.std()+1e-6)
+        rh_c = h - p_anch_tr[:, 1]; rh_c = (rh_c - rh_c.mean())/(rh_c.std()+1e-6)
+        tail_d = (d > 1.8).astype(np.float32); tail_d = (tail_d - tail_d.mean())/(tail_d.std()+1e-6)
+        corr_d = np.abs((M_tr.T @ yd_c)/N_tr) + 0.90*np.abs((M_tr.T @ rd_c)/N_tr) + 0.60*np.abs((M_tr.T @ tail_d)/N_tr)
+        corr_h = np.abs((M_tr.T @ yh_c)/N_tr) + 0.90*np.abs((M_tr.T @ rh_c)/N_tr)
+        M_sub_u = M_tr[::8] / (np.linalg.norm(M_tr[::8], axis=0, keepdims=True) + 1e-6)
+
+        def greedy_pick(pool, sc, k_pick, max_cos):
+            cand = sorted(pool, key=lambda j: -sc[j])[:min(len(pool), k_pick * 6)]; picked = []
+            for j in cand:
+                if not picked or float(np.abs(M_sub_u[:, picked].T @ M_sub_u[:, j]).max()) < max_cos: picked.append(j)
+                if len(picked) >= k_pick: break
+            for j in cand:
+                if len(picked) >= k_pick: break
+                if j not in picked: picked.append(j)
+            return picked
+
+        rem_p = list(range(H_lim, D_tot))
+        ep_d = greedy_pick(rem_p, corr_d, 44, 0.72)
+        ep_idx = np.array(list(dict.fromkeys(greedy_pick(list(range(H_lim)), 1.25*corr_d + corr_h, 58, 0.92) + ep_d + greedy_pick([j for j in rem_p if j not in set(ep_d)], corr_h, 26, 0.74)))[:124], dtype=np.int32)
+        M_ep = len(ep_idx); P_pairs = (M_ep * (M_ep + 1)) // 2
+        top_rem = sorted(rem_p, key=lambda j: -max(1.20*corr_d[j], corr_h[j]))
+        gate_idx = np.array(top_rem[:256], dtype=np.int32)
+        lin_m1_idx = np.array(list(range(H_lim)) + top_rem[:808], dtype=np.int32)
+        lin_m2_idx = np.array(list(range(H_lim)) + top_rem[:680], dtype=np.int32)
+        knots19 = np.linspace(-1.8, 4.0, 19, dtype=np.float32)
+
+        def mchr(p1, y1):
+            return 0.25 * sum(float(pearsonr(p1[folds == f], y1[folds == f])[0]) for f in range(4))
+
+        def solve_rkhs_tr(build_fn, D_f, y_t, lams, pen_v, eval_y=None, prior_p=None):
+            sub_b = build_fn(np.linspace(0, N_tr - 1, 2048, dtype=np.int32)).copy()
+            mu0, isd0 = sub_b.mean(0, keepdims=True).astype(np.float32), (np.float32(1.0)/np.sqrt(sub_b.var(0, keepdims=True)+0.008)).astype(np.float32)
+            Gall, Gfb = np.zeros((D_f, D_f), np.float32, order="F"), np.zeros((D_f, D_f), np.float32, order="F")
+            Hf_l, sxf_l, syf_l, nsf_l = [], [], [], []
+            for fid in range(4):
+                ms = np.where(folds == fid)[0]; Gfb.fill(0.0); Hf = np.zeros((D_f, 2), np.float64); sxf = np.zeros(D_f, np.float64)
+                xm = np.lib.format.open_memmap(os.path.join(FIT_CACHE_DIR, f"s4x_{fid}.npy"), mode="w+", dtype=np.float16, shape=(len(ms), D_f))
+                for a0 in range(0, len(ms), 4096):
+                    Xb = build_fn(ms[a0:a0+4096]); np.subtract(Xb, mu0, out=Xb); np.multiply(Xb, isd0, out=Xb); xm[a0:a0+4096] = Xb
+                    _v2_blas.ssyrk(alpha=1.0, a=Xb.T, beta=1.0, c=Gfb, lower=0, trans=0, overwrite_c=1)
+                    Hf += (y_t[ms[a0:a0+4096]].T @ Xb).T.astype(np.float64); sxf += Xb.sum(0, dtype=np.float64)
+                del xm; Gall += Gfb; np.save(os.path.join(FIT_CACHE_DIR, f"s4g_{fid}.npy"), Gfb)
+                Hf_l.append(Hf); sxf_l.append(sxf); syf_l.append(y_t[ms].sum(0, dtype=np.float64)); nsf_l.append(len(ms))
+            Hall, sxall, syall = sum(Hf_l), sum(sxf_l), sum(syf_l)
+            oof_l = {l: np.empty((N_tr, 2), np.float32) for l in lams}
+            for fid in range(4):
+                ms = np.where(folds == fid)[0]; np.subtract(Gall, np.load(os.path.join(FIT_CACHE_DIR, f"s4g_{fid}.npy")), out=Gfb); os.remove(os.path.join(FIT_CACHE_DIR, f"s4g_{fid}.npy"))
+                mk = _v2_solve_gram_multi(Gfb, Hall - Hf_l[fid], sxall - sxf_l[fid], syall - syf_l[fid], N_tr - nsf_l[fid], lams, pen_v, 0.020)
+                Wc, bc = np.hstack([mk[l][0] for l in lams]).astype(np.float32), np.concatenate([mk[l][1] for l in lams]).astype(np.float32)
+                xm = np.load(os.path.join(FIT_CACHE_DIR, f"s4x_{fid}.npy"), mmap_mode="r")
+                for a0 in range(0, len(ms), 8192):
+                    pr = xm[a0:a0+8192].astype(np.float32) @ Wc + bc
+                    for li, l in enumerate(lams): oof_l[l][ms[a0:a0+8192]] = pr[:, 2*li:2*(li+1)]
+                del xm; os.remove(os.path.join(FIT_CACHE_DIR, f"s4x_{fid}.npy"))
+            y_ref = y_t if eval_y is None else eval_y
+            best_l = [max(lams, key=lambda l: mchr((oof_l[l][:, c] if prior_p is None else prior_p[:, c] + oof_l[l][:, c]), y_ref[:, c])) for c in range(2)]
+            p_oof = np.column_stack([oof_l[best_l[0]][:, 0], oof_l[best_l[1]][:, 1]]).astype(np.float32)
+            fm = _v2_solve_gram_multi(Gall, Hall, sxall, syall, N_tr, sorted(set(best_l)), pen_v, 0.020); del Gall, Gfb
+            Wb = np.column_stack([fm[best_l[0]][0][:, 0], fm[best_l[1]][0][:, 1]]).astype(np.float32)
+            bb = np.array([fm[best_l[0]][1][0], fm[best_l[1]][1][1]], np.float32)
+            return p_oof, (Wb * isd0.T).astype(np.float32), (bb - (mu0 * isd0) @ Wb).ravel().astype(np.float32)
+
+        def oof_proc(tfn, ra, cs, rk):
+            ed = np.float32(ra) * np.eye(D_tot, dtype=np.float32)
+            Yf = tfn(y_tr); Ynf = ((Yf - Yf.mean(0, keepdims=True))/(Yf.std(0, keepdims=True)+1e-6)).astype(np.float32)
+            Wf = solve((Gm_all/float(N_tr)).astype(np.float32) + ed, ((M_tr.T @ Ynf)/float(N_tr)).astype(np.float32), assume_a="pos", lower=False).astype(np.float64)
+            Uw, sw, _ = np.linalg.svd(Wf, full_matrices=False)
+            Pf = (Uw[:, :rk] * (np.sqrt(np.maximum(sw[:rk], 1e-4)) * float(cs))[None, :]).astype(np.float32)
+            Zoof = np.empty((N_tr, rk), np.float32)
+            for fid in range(4):
+                iv, it = np.where(folds == fid)[0], np.where(folds != fid)[0]
+                Yr = tfn(y_tr[it]); Yn = ((Yr - Yr.mean(0, keepdims=True))/(Yr.std(0, keepdims=True)+1e-6)).astype(np.float32)
+                Wk = solve(((Gm_all - Gm_folds[fid])/float(len(it))).astype(np.float32) + ed, ((M_tr[it].T @ Yn)/float(len(it))).astype(np.float32), assume_a="pos", lower=False).astype(np.float64)
+                Uk, sk, _ = np.linalg.svd(Wk, full_matrices=False)
+                Bk = Uk[:, :rk] * (np.sqrt(np.maximum(sk[:rk], 1e-4)) * float(cs))[None, :]
+                Up, _, Vpt = np.linalg.svd(Bk.T @ Pf.astype(np.float64), full_matrices=False)
+                Zoof[iv] = M_tr[iv] @ (Bk @ (Up @ Vpt)).astype(np.float32)
+            return Zoof, Pf
+
+        def build_m1(idx):
+            pab, mb = p_anch_tr[idx], M_tr[idx]; B = len(mb); sd, sh = pab[:, 0], pab[:, 1]
+            cols = [pab, (sd - sh)[:, None], mb[:, lin_m1_idx]]; f0 = np.float32(0.0)
+            for k_v in knots19: cols += [np.maximum(f0, sd - k_v)[:, None], np.maximum(f0, sh - k_v)[:, None], np.maximum(f0, k_v - sd)[:, None], np.maximum(f0, k_v - sh)[:, None]]
+            gd = (1./(1.+np.exp(-np.clip(1.6*(sd - 0.25), -12., 12.)))).astype(np.float32)
+            gh = (1./(1.+np.exp(-np.clip(1.6*(sh - 0.20), -12., 12.)))).astype(np.float32)
+            gc = mb[:, gate_idx]; cols += [gd[:, None]*gc, gh[:, None]*gc]
+            E_e = np.ascontiguousarray(mb[:, ep_idx], np.float32); pr = np.empty((B, P_pairs), np.float32)
+            lib2.build_upper_pairs_cpp(_ptr(E_e), B, M_ep, _ptr(pr)); cols.append(pr)
+            return np.ascontiguousarray(np.hstack(cols), np.float32)
+
+        Dm1 = 3 + len(lin_m1_idx) + 4*len(knots19) + 2*len(gate_idx) + P_pairs
+        pen_m1 = np.ones(Dm1, np.float32); pen_m1[:3+len(lin_m1_idx)+4*len(knots19)] = 0.22; pen_m1[-P_pairs:] = 3.2
+        p_m1_tr, Wm1, bm1 = solve_rkhs_tr(build_m1, Dm1, y_tr, [24000., 72000.], pen_m1)
+
+        rng_s4 = np.random.default_rng(2027)
+        act_m = (np.abs(d) > 1.0) | (np.abs(h) > 1.0) | (np.abs(d - p_m1_tr[:, 0]) > 1.2)
+        ia, ib = np.where(act_m)[0], np.where(~act_m)[0]
+        sel_p = np.concatenate([rng_s4.choice(ia, min(16000, len(ia)), replace=False), rng_s4.choice(ib, min(8000, len(ib)), replace=False)])
+
+        def fit_hkrr(Z_s, Pz_f16, Lin_s, Km, Kl, lams, lpen, sd_i, yt, ev_y=None, pr_p=None):
+            Dz, Dl = Z_s.shape[1], Lin_s.shape[1]
+            prf16 = _v2_euclidean_kmeans(Z_s[sel_p], Km + Kl, n_iter=6, seed=sd_i).astype(np.float16)
+            pr = prf16.astype(np.float32); PmT = np.ascontiguousarray(pr[:Km].T, np.float32); cn2 = np.ascontiguousarray((pr[:Km]**2).sum(1), np.float32); Pl = np.ascontiguousarray(pr[Km:], np.float32)
+            md2 = float(np.median(np.maximum(0.0, (Z_s[:4096]**2).sum(1, keepdims=True) + cn2[None, :] - 2.0*(Z_s[:4096]@PmT))))
+            ml1 = float(np.median(np.abs(Z_s[:512, None, :] - Pl[None, :256, :]).sum(axis=2)))
+            gv = np.array([0.45/max(md2, 1.0), 1.55/max(md2, 1.0), 2.80/max(md2, 1.0), 1.00/max(ml1, 1.0), 2.25/max(ml1, 1.0)], np.float32)
+            ka2, ka1, kr1, kr2 = (Km*3)//8, (Km*4)//8, (Km*6)//8, (Km*7)//8
+
+            def mfn(idx):
+                zb, lb = np.ascontiguousarray(Z_s[idx], np.float32), np.ascontiguousarray(Lin_s[idx], np.float32); B = len(zb)
+                zn2 = np.ascontiguousarray((zb*zb).sum(1), np.float32); dm = np.ascontiguousarray(zb@PmT, np.float32); ok = np.empty((B, Km+Kl), np.float32)
+                lib2.eval_hybrid_arccos_rbf_lap_cpp(_ptr(zb), Dz, _ptr(dm), _ptr(zn2), _ptr(cn2), Km, _ptr(Pl), Kl, B, ka2, ka1, kr1, kr2, ct.c_float(gv[0]), ct.c_float(gv[1]), ct.c_float(gv[2]), ct.c_float(gv[3]), ct.c_float(gv[4]), _ptr(ok))
+                return np.hstack([lb, ok])
+
+            pen = np.where(np.arange(Dl + Km + Kl) < Dl, lpen, 1.0).astype(np.float32)
+            po, We, be = solve_rkhs_tr(mfn, Dl + Km + Kl, yt, lams, pen, ev_y, pr_p)
+            return po, Pz_f16, prf16, gv, We, be
+
+        def t_jnt(yb):
+            db, hb = yb[:, 0], yb[:, 1]
+            cols = [1.35*db, hb, 1.30*(db - 0.55*hb), 0.5*(db + hb), 1.20*(db - hb), 1.25*np.maximum(0., db)*(hb<0.).astype(np.float32), np.maximum(0., hb)*(db<0.).astype(np.float32), np.maximum(0., db)*np.maximum(0., hb), np.minimum(0., db+0.8), np.minimum(0., hb+0.8)]
+            for qt in (-0.5, 0.2, 1.0, 1.8, 2.6): cols += [1.25*(db>qt).astype(np.float32), (hb>qt).astype(np.float32), 1.25*np.maximum(0., db-qt), np.maximum(0., hb-qt)]
+            return np.column_stack(cols).astype(np.float32)
+
+        Zs32, Ps32 = oof_proc(t_jnt, 0.35, 2.3, 32)
+        rw_j = np.sqrt(0.12 + 3.2*corr_d + 2.0*corr_h).astype(np.float32)
+        ew_j, ev_j = _v2_fast_top_eigh(((Gm_all/float(N_tr)).astype(np.float32)*rw_j[:, None]*rw_j[None, :]).astype(np.float64) + 0.08*np.eye(D_tot), 224, 3001)
+        Pj224 = np.ascontiguousarray(rw_j[:, None]*(ev_j*((ew_j+0.05)**(-0.35))[None, :]).astype(np.float32), np.float32)
+        p_m2_tr, Pm2, prm2, gm2, Wm2, bm2 = fit_hkrr(np.hstack([Zs32, M_tr @ Pj224.astype(np.float16).astype(np.float32)]), np.hstack([Ps32, Pj224]).astype(np.float16), M_tr[:, lin_m2_idx], 6656, 1280, [26000., 80000.], 0.28, 2028, y_tr)
+
+        Zs_d, Ps_d = oof_proc(lambda yb: np.column_stack([1.5*yb[:,0], yb[:,0]-0.55*yb[:,1], np.maximum(0., yb[:,0]-0.8), np.maximum(0., yb[:,0]-1.8), np.maximum(0., yb[:,0]-2.7), np.minimum(0., yb[:,0]+0.7), (yb[:,0]>0.5).astype(np.float32), (yb[:,0]>1.6).astype(np.float32), (yb[:,0]>2.5).astype(np.float32), np.maximum(0., yb[:,0])*(yb[:,1]<0.).astype(np.float32)]).astype(np.float32), 0.30, 2.4, 10)
+        rw_d = np.sqrt(0.08 + 4.0*corr_d + 0.4*corr_h).astype(np.float32)
+        ew_d, ev_d = _v2_fast_top_eigh(((Gm_all/float(N_tr)).astype(np.float32)*rw_d[:, None]*rw_d[None, :]).astype(np.float64) + 0.08*np.eye(D_tot), 70, 3002)
+        Pd70 = np.ascontiguousarray(rw_d[:, None]*(ev_d*((ew_d+0.05)**(-0.35))[None, :]).astype(np.float32), np.float32)
+        p_m3d_tr, Pm3d, prm3d, gm3d, Wm3d, bm3d = fit_hkrr(np.hstack([Zs_d, M_tr @ Pd70.astype(np.float16).astype(np.float32)]), np.hstack([Ps_d, Pd70]).astype(np.float16), M_tr[:, :H_lim], 5120, 1024, [18000., 55000.], 0.25, 2029, y_tr)
+
+        Zs_h, Ps_h = oof_proc(lambda yb: np.column_stack([1.5*yb[:,1], yb[:,1]-0.45*yb[:,0], np.maximum(0., yb[:,1]-0.8), np.maximum(0., yb[:,1]-1.8), np.maximum(0., yb[:,1]-2.7), np.minimum(0., yb[:,1]+0.7), (yb[:,1]>0.5).astype(np.float32), (yb[:,1]>1.6).astype(np.float32), (yb[:,1]>2.5).astype(np.float32), np.maximum(0., yb[:,1])*(yb[:,0]<0.).astype(np.float32)]).astype(np.float32), 0.30, 2.4, 10)
+        rw_h = np.sqrt(0.08 + 0.4*corr_d + 4.0*corr_h).astype(np.float32)
+        ew_h, ev_h = _v2_fast_top_eigh(((Gm_all/float(N_tr)).astype(np.float32)*rw_h[:, None]*rw_h[None, :]).astype(np.float64) + 0.08*np.eye(D_tot), 54, 3003)
+        Ph54 = np.ascontiguousarray(rw_h[:, None]*(ev_h*((ew_h+0.05)**(-0.35))[None, :]).astype(np.float32), np.float32)
+        p_m3h_tr, Pm3h, prm3h, gm3h, Wm3h, bm3h = fit_hkrr(np.hstack([Zs_h, M_tr @ Ph54.astype(np.float16).astype(np.float32)]), np.hstack([Ps_h, Ph54]).astype(np.float16), M_tr[:, :H_lim], 4096, 1024, [18000., 55000.], 0.25, 2030, y_tr)
+
+        p_pr4 = (0.45*p_m1_tr + 0.15*p_m2_tr + 0.20*p_m3d_tr + 0.20*p_m3h_tr).astype(np.float32)
+        res4 = (y_tr - p_pr4).astype(np.float32)
+        Zs_c, Ps_c = oof_proc(lambda yb: np.column_stack([yb[:,0]-0.6*yb[:,1], yb[:,1]-0.5*yb[:,0], np.maximum(0., yb[:,0]-1.2), np.maximum(0., yb[:,1]-1.2), np.maximum(0., yb[:,0]-2.4), np.maximum(0., yb[:,1]-2.4), np.minimum(0., yb[:,0]+0.9), np.minimum(0., yb[:,1]+0.9), np.maximum(0., yb[:,0])*(yb[:,1]<-0.2).astype(np.float32), np.maximum(0., yb[:,1])*(yb[:,0]<-0.2).astype(np.float32), (np.abs(yb[:,0])>1.8).astype(np.float32), (np.abs(yb[:,1])>1.8).astype(np.float32)]).astype(np.float32), 0.35, 2.1, 12)
+        r4d, r4h = (res4[:,0]-res4[:,0].mean())/(res4[:,0].std()+1e-6), (res4[:,1]-res4[:,1].mean())/(res4[:,1].std()+1e-6)
+        rw_r = np.sqrt(0.06 + 4.5*np.abs((M_tr.T @ r4d)/N_tr) + 3.5*np.abs((M_tr.T @ r4h)/N_tr) + 0.8*corr_d).astype(np.float32)
+        ew_r, ev_r = _v2_fast_top_eigh(((Gm_all/float(N_tr)).astype(np.float32)*rw_r[:, None]*rw_r[None, :]).astype(np.float64) + 0.08*np.eye(D_tot), 116, 3009)
+        Pr116 = np.ascontiguousarray(rw_r[:, None]*(ev_r*((ew_r+0.05)**(-0.35))[None, :]).astype(np.float32), np.float32)
+        d5_tr, Pm5, prm5, gm5, Wm5, bm5 = fit_hkrr(np.hstack([Zs_c, M_tr @ Pr116.astype(np.float16).astype(np.float32)]), np.hstack([Ps_c, Pr116]).astype(np.float16), M_tr[:, :H_lim], 5120, 1024, [110000., 300000., 800000.], 0.45, 2035, res4, y_tr, p_pr4)
+        p_m5_tr = (p_pr4 + d5_tr).astype(np.float32)
+
+        cand_tr = [p_anch_tr, p_m1_tr, p_m2_tr, p_m3d_tr, p_m3h_tr, p_m5_tr]
+        n_m = len(cand_tr); w_prior = np.array([1.0/n_m]*n_m + [0.0], np.float64); eye_m = np.eye(n_m + 1); eye_m[-1, -1] = 0.0
+        p_base_tr = np.empty_like(y_tr); W_simplex = np.zeros((n_m + 1, 2), np.float32)
+        for c in range(2):
+            Xt = np.column_stack([m[:, c] for m in cand_tr] + [np.ones(N_tr, np.float32)]).astype(np.float64)
+            best_l, best_r, best_oof = None, -1.0, None
+            for lm in [50.0, 200.0, 800.0, 3200.0, 12000.0]:
+                oof_c = np.empty(N_tr, np.float32)
+                for fid in range(4):
+                    mf = (folds == fid)
+                    oof_c[mf] = (Xt[mf] @ _v2_solve_nn_simplex_ridge(Xt[~mf].T @ Xt[~mf], Xt[~mf].T @ y_tr[~mf, c], lm*0.75, eye_m, w_prior)).astype(np.float32)
+                rc_v = mchr(oof_c, y_tr[:, c])
+                if rc_v > best_r: best_r, best_l, best_oof = rc_v, lm, oof_c
+            p_base_tr[:, c] = best_oof
+            W_simplex[:, c] = _v2_solve_nn_simplex_ridge(Xt.T @ Xt, Xt.T @ y_tr[:, c], best_l, eye_m, w_prior).astype(np.float32)
+
+        Z9a_tr = Cn_tr[:, 104 + 872 + 570 + 320:]
+        Xv_t = _build_veto_features(p_base_tr, Z9a_tr, e9a_tr)
+        mv_v, sv_v = Xv_t.mean(0, keepdims=True).astype(np.float32), np.maximum(Xv_t.std(0, keepdims=True), 1e-5).astype(np.float32)
+        Xvt_n = np.clip((Xv_t - mv_v)/sv_v, -4.5, 4.5); res_b = (y_tr - p_base_tr).astype(np.float64)
+        lams_v = [25000., 75000., 220000.]; oof_v = {lv: np.empty_like(y_tr) for lv in lams_v}
+        for fid in range(4):
+            mf = (folds == fid); rm = res_b[~mf].mean(0, keepdims=True)
+            Gv, Hv = (Xvt_n[~mf].T @ Xvt_n[~mf]).astype(np.float64), (Xvt_n[~mf].T @ (res_b[~mf] - rm)).astype(np.float64)
+            for lv in lams_v: oof_v[lv][mf] = p_base_tr[mf] + (Xvt_n[mf] @ solve(Gv + lv*np.eye(Xvt_n.shape[1]), Hv, assume_a="pos") + rm).astype(np.float32)
+        p_param_tr = p_base_tr.copy(); W_veto, b_veto = np.zeros((Xvt_n.shape[1], 2), np.float32), np.zeros(2, np.float32)
+        Gv_all, rm_all = (Xvt_n.T @ Xvt_n).astype(np.float64), res_b.mean(0, keepdims=True)
+        for c in range(2):
+            r0 = mchr(p_base_tr[:, c], y_tr[:, c]); bl = max(lams_v, key=lambda lv: mchr(oof_v[lv][:, c], y_tr[:, c]))
+            if mchr(oof_v[bl][:, c], y_tr[:, c]) > r0 + 1e-5:
+                p_param_tr[:, c] = oof_v[bl][:, c]
+                W_veto[:, c] = solve(Gv_all + (bl*1.33)*np.eye(Xvt_n.shape[1]), (Xvt_n.T @ (res_b[:, c] - rm_all[0, c])).astype(np.float64), assume_a="pos").astype(np.float32)
+                b_veto[c] = float(rm_all[0, c])
+
+        _v2_fast_savez(
+            os.path.join(checkpoint_dir, "hl_v2_stage4.npz"),
+            H_lim=np.int32(H_lim), D_tot=np.int32(D_tot), Wa_anch=Wa_anch,
+            ep_idx=ep_idx, gate_idx=gate_idx, lin_m1_idx=lin_m1_idx, lin_m2_idx=lin_m2_idx,
+            W_m1_eff=Wm1, b_m1_eff=bm1,
+            P_m2=Pm2, pr_m2=prm2, g_m2=gm2, W_m2_eff=Wm2, b_m2_eff=bm2,
+            P_m3d=Pm3d, pr_m3d=prm3d, g_m3d=gm3d, W_m3d_eff=Wm3d, b_m3d_eff=bm3d,
+            P_m3h=Pm3h, pr_m3h=prm3h, g_m3h=gm3h, W_m3h_eff=Wm3h, b_m3h_eff=bm3h,
+            P_m5=Pm5, pr_m5=prm5, g_m5=gm5, W_m5_eff=Wm5, b_m5_eff=bm5,
+            W_simplex=W_simplex, mv_v=mv_v, sv_v=sv_v, W_veto=W_veto, b_veto=b_veto,
+        )
+
+        # Homology fit strictly via 4-Chr OOF
+        m16_a = pext_mask_from_str("XXX.X.XXXX.X.XXX"); m16_b = pext_mask_from_str("XX.XX.XXXX.XX.XX"); m16_c = pext_mask_from_str("XXX..XXXXXX..XXX")
+        m15_a = pext_mask_from_str("XXX.XX.X.XX.XXX"); m14_a = pext_mask_from_str("XXX..XXXX..XXX")
+        ty4_f16 = np.hstack([y_tr, y_tr - p_param_tr]).astype(np.float16)
+        ty4_tr = np.ascontiguousarray(ty4_f16, np.float32)
+        hom_tr = np.zeros((N_tr, 36), np.float32)
+        for fid in range(4):
+            mf = (folds == fid)
+            s_in, r_in, y_in = np.ascontiguousarray(seq_tr[~mf]), np.ascontiguousarray(rc_tr[~mf]), np.ascontiguousarray(ty4_tr[~mf])
+            s_out, r_out = np.ascontiguousarray(seq_tr[mf]), np.ascontiguousarray(rc_tr[mf])
+            hdl_f = lib2.hom_wide_build_cpp(_ptr(s_in), _ptr(r_in), len(s_in), L, ct.c_uint32(m16_a), ct.c_uint32(m16_b), ct.c_uint32(m16_c), ct.c_uint32(m15_a), ct.c_uint32(m14_a), _ptr(y_in))
+            buf = np.zeros((int(mf.sum()), 36), np.float32)
+            lib2.hom_wide_query_cpp(ct.c_void_p(hdl_f), _ptr(s_out), _ptr(r_out), int(mf.sum()), _ptr(buf))
+            lib2.hom_wide_free_cpp(ct.c_void_p(hdl_f))
+            hom_tr[mf] = buf
+        Xh_t = _v2_build_hom36_meta(p_param_tr, hom_tr)
+        mm_h = Xh_t.mean(0, keepdims=True, dtype=np.float64).astype(np.float32)
+        sm_h = np.maximum(Xh_t.std(0, keepdims=True, dtype=np.float64), 1e-4).astype(np.float32)
+        Xnt = np.hstack([np.clip((Xh_t - mm_h)/sm_h, -6.0, 6.0), np.ones((N_tr, 1), np.float32)]).astype(np.float64)
+        eye_h = np.eye(Xnt.shape[1]); eye_h[-1, -1] = 0.0; res_h = (y_tr - p_param_tr).astype(np.float64)
+        lams_h = [1200., 3600., 11000., 32000., 95000.]; oofs_h = {lh: np.empty_like(y_tr) for lh in lams_h}
+        for fid in range(4):
+            mf = (folds == fid); Gh, Hh = Xnt[~mf].T @ Xnt[~mf], Xnt[~mf].T @ res_h[~mf]
+            for lh in lams_h: oofs_h[lh][mf] = p_param_tr[mf] + (Xnt[mf] @ solve(Gh + lh*eye_h, Hh, assume_a="pos")).astype(np.float32)
+        Gh_all, Hh_all = Xnt.T @ Xnt, Xnt.T @ res_h
+        p_full_tr = p_param_tr.copy(); W_hom, b_hom = np.zeros((Xh_t.shape[1], 2), np.float32), np.zeros(2, np.float32)
+        for c in range(2):
+            r_par = mchr(p_param_tr[:, c], y_tr[:, c]); bl = max(lams_h, key=lambda lh: mchr(oofs_h[lh][:, c], y_tr[:, c]))
+            if mchr(oofs_h[bl][:, c], y_tr[:, c]) > r_par + 1e-5:
+                p_full_tr[:, c] = oofs_h[bl][:, c]
+                wc = solve(Gh_all + (bl*1.33)*eye_h, Hh_all[:, c], assume_a="pos")
+                W_hom[:, c], b_hom[c] = wc[:-1].astype(np.float32), float(wc[-1])
+        out_hom = os.path.join(checkpoint_dir, "hl_v2_homology.npz")
+        _v2_fast_savez(out_hom, seq_nibbles=pack_nibbles(seq_tr), ty4_f16=ty4_f16, mm_h=mm_h, sm_h=sm_h, W_hom=W_hom, b_hom=b_hom)
+
+        param_shards = ["hl_v2_base.npz", "hl_v2_eng_k.npz", "hl_v2_eng_j.npz", "hl_v2_eng_f.npz", "hl_v2_eng_b.npz", "hl_v2_eng_g.npz", "hl_v2_stage4.npz"]
+        p_mib = sum(os.path.getsize(os.path.join(checkpoint_dir, fn)) for fn in param_shards) / (1024.0 * 1024.0)
+        f_mib = p_mib + os.path.getsize(out_hom) / (1024.0 * 1024.0)
+        with open(os.path.join(checkpoint_dir, "hl_meta.json"), "w") as jf:
+            json.dump({
+                "version": "hl_v2_core6",
+                "n_train_unique_loci": int(N_tr),
+                "n_chromosome_folds": 4,
+                "H_lim": int(H_lim),
+                "D_tot": int(D_tot),
+                "parametric_shards": param_shards,
+                "homology_shard": "hl_v2_homology.npz",
+                "parametric_mib": round(p_mib, 3),
+                "full_mib": round(f_mib, 3),
+                "train_4chr_oof": {
+                    "parametric_dev_pcc": round(float(pearsonr(p_param_tr[:, 0], y_tr[:, 0])[0]), 5),
+                    "parametric_hk_pcc": round(float(pearsonr(p_param_tr[:, 1], y_tr[:, 1])[0]), 5),
+                    "full_dev_pcc": round(float(pearsonr(p_full_tr[:, 0], y_tr[:, 0])[0]), 5),
+                    "full_hk_pcc": round(float(pearsonr(p_full_tr[:, 1], y_tr[:, 1])[0]), 5),
+                },
+            }, jf, indent=2)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Fit and package HL DeepSTARR Regulatory Grammar.")
+    parser = argparse.ArgumentParser(description="Fit and package HL v2 Core6 DeepSTARR Regulatory Grammar.")
     parser.add_argument("--checkpoint-dir", default=os.path.join(BASE_DIR, "artifacts_hl"))
-    parser.add_argument("--stage", choices=["all", "e1", "e2", "e37", "e237", "e69a", "stage4a", "stage4b", "stage4_sup_ab", "stage4c"], default="all")
+    parser.add_argument("--stage", choices=["all", "base", "g", "k", "j", "f", "b", "stage4"], default="all")
     args = parser.parse_args()
     fit_and_save(args.checkpoint_dir, stage=args.stage)
 
