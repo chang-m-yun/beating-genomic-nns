@@ -31,7 +31,7 @@ OMP_NUM_THREADS=4 OMP_WAIT_POLICY=PASSIVE python3 review/test_5_snail_vignette.p
 ## Summary of Tests and Verified Results
 
 ### Test 1 — Two-Strand Performance Comparison (`test_1_two_strand_performance.py`)
-**Finding:** Official DeepSTARR `Val` (`N = 40,570`) and `Test` (`N = 41,186`) are exact reverse-complement paired datasets (`rc(seq[:N/2]) == seq[N/2:]`, identical labels). HL evaluates both strands (`seq + rc`) by construction, whereas the baseline DeepSTARR CNN was evaluated on 1 strand at a time. Simply averaging the exact same released 624,738-parameter DeepSTARR CNN over both strands ($\frac{1}{2}[f(s) + f(\operatorname{rc}(s))]$, zero retraining, exact `0.0` strand discrepancy) **beats both Pure Parametric HL and Full HL on Val and Test**.
+**Finding:** Official DeepSTARR `Val` (`N = 40,570`) and `Test` (`N = 41,186`) are exact reverse-complement paired datasets (`rc(seq[:N/2]) == seq[N/2:]`, identical labels). HL evaluates both strands (`seq + rc`) by construction, whereas the baseline DeepSTARR CNN was evaluated on 1 strand at a time. Simply averaging the exact same released 624,738-parameter DeepSTARR CNN over both strands (`0.5 * (f(s) + f(rc(s)))`, zero retraining, exact `0.0` strand discrepancy) **beats both Pure Parametric HL and Full HL on Val and Test**.
 
 | Split | Method | Dev *r* ↑ | Hk *r* ↑ | Mean *r* ↑ | Mean MSE ↓ |
 |---|---|---:|---:|---:|---:|
