@@ -2,18 +2,10 @@
 """
 Test 4: Cross-Fold CV Leakage Audit, Live 10-mer Leak Counterfactual, and Multi-Run Test Check.
 
-Verifies:
-  1. Static code audit of `hl_deepstarr.py`: documents exact lines where PWMs, k-mer screens,
-     unsupervised/corr-weighted PCAs, feature selection, and all 30,664 K-means centroids
-     (576 in E3 + 30,088 in Stage 4) are fit across all 4 training folds BEFORE fold splits
-     (noting accurately that only a small supervised projection slice uses `_oof_sup_subspace`).
-  2. Live counterfactual on Engine 6's exact C++ `screen_10mers` + `extract_gkm8_and_10mer`
-     + Ridge pipeline across the 201,148 unique training loci (4 contiguous ~50k folds):
-     screening 10-mers on all 4 folds (as coded) artificially inflates Fold-0 "OOF" Dev r
-     while degrading actual Held-Out Test Dev r compared to strict 3-fold screening.
-  3. Multi-run Test evaluation audit (`runs/trials.jsonl` + `artifacts_hl/verify_test.json`):
-     proves Held-Out Test was unlocked on earlier prototypes (`v0`, `v5`) before the final
-     `hl_deepstarr.py` run, contradicting the claim of only touching Test once after freezing.
+Trace global fits, compare two 10-mer screens on one contiguous index
+holdout, and list reported Test results. This reduced experiment reuses
+the final stack's rounded labels and residuals. It cannot reproduce the
+chromosome folds or quantify leakage in the full Engine 6 pipeline.
 """
 from __future__ import annotations
 
@@ -37,16 +29,16 @@ from _utils import (
 
 
 def audit_pre_split_leaks(src_lines: List[str]) -> List[Dict[str, object]]:
-    """Locate exact lines in hl_deepstarr.py where global fit precedes 4-fold CV."""
+    """Locate exact lines in hl_deepstarr.py where fitted inputs are shared across folds."""
     checks: List[Tuple[str, str]] = [
-        ("E1v2: 192 PWMs discovered on full train before 4-fold CV", r"= discover_sign_concordant_trinuc_pwms\(lib, seq_u8, rc_u8, y_trn"),
-        ("E2: 430k-candidate k-mer screen on full train before 4-fold CV", r"lib\.screen_full_spectrum\(_ptr\(seq_tr\)"),
-        ("E3: supervised P_win + 576 K-means centroids on full train before 4-fold CV", r"C_win = fast_kmeans\(Um_sub\[sel_w\], 576"),
-        ("E6: 1.58M gapped-8mer & 10-mer screen on full train before 4-fold CV", r"lib\.screen_10mers\(_ptr\(seq_tr\)"),
-        ("E6: 64 archetype K-means targets built on full train before 4-fold CV", r"Y78 = build_cis_regulatory_archetypes\(seq_tr, rc_tr, y_tr"),
-        ("E9A: top-1344 7-mer screening on full train before 4-fold CV", r"top1344 = np\.argsort\("),
-        ("Stage 4: cb mean/std standardization on full train before 4-fold CV", r"cmu = C_raw\.mean\(0, keepdims=True\)"),
-        ("Stage 4a: M4a-1 corr_d/corr_h + ep_idx/gate_idx on full train before 4-fold CV", r"ep_idx_arr = np\.array\(list\(dict\.fromkeys"),
+        ("E1v2: 192 PWMs discovered across training folds", r"= discover_sign_concordant_trinuc_pwms\(lib, seq_u8, rc_u8, y_trn"),
+        ("E2: 430k-candidate k-mer screen across training folds", r"lib\.screen_full_spectrum\(_ptr\(seq_tr\)"),
+        ("E3: supervised P_win + 576 K-means centroids across training folds", r"C_win = fast_kmeans\(Um_sub\[sel_w\], 576"),
+        ("E6: 1.58M gapped-8mer & 10-mer screen across training folds", r"lib\.screen_10mers\(_ptr\(seq_tr\)"),
+        ("E6: 64 archetype K-means targets built across training folds", r"Y78 = build_cis_regulatory_archetypes\(seq_tr, rc_tr, y_tr"),
+        ("E9A: top-1344 7-mer screening across training folds", r"top1344 = np\.argsort\("),
+        ("Stage 4: cb mean/std standardization across training folds", r"cmu = C_raw\.mean\(0, keepdims=True\)"),
+        ("Stage 4a: M4a-1 corr_d/corr_h + ep_idx/gate_idx across training folds", r"ep_idx_arr = np\.array\(list\(dict\.fromkeys"),
         ("Stage 4a: M4a-2 unsupervised 190D PCA + 7,680 K-means centroids on full train", r"protos2 = fast_kmeans\(Zm2\[sel_p\], 6144"),
         ("Stage 4b: M4a-4 corr-weighted PCA + 7,168 K-means centroids on full train", r"protos4 = fast_kmeans\(Zq\[sel_p\], 6144"),
         ("Stage 4b: M4a-5 corr-weighted PCAs + 7,560 K-means centroids on full train", r"pr_d5 = fast_kmeans\(Zd5\[sel_d5\]"),
@@ -64,8 +56,8 @@ def audit_pre_split_leaks(src_lines: List[str]) -> List[Dict[str, object]]:
     return found
 
 
-def run_10mer_leak_counterfactual() -> Dict[str, float]:
-    """Run Engine 6's exact 10-mer screener + Ridge in Leaky (all 4 folds) vs Strict (3 train folds)."""
+def run_10mer_leak_counterfactual() -> Dict[str, object]:
+    """Share the C++ 10-mer primitives while changing which rows enter the screen."""
     hl, hl_model = load_hl_model()
     lib = hl_model["lib"]
 
@@ -73,7 +65,7 @@ def run_10mer_leak_counterfactual() -> Dict[str, float]:
     seq_te, rc_te, y_te = load_split("test")
     n_tr, seq_len = seq_tr.shape
 
-    # Contiguous 4-way folds (~50k each; training FASTA is ordered by chromosome)
+    # Only row indices are available here. Production uses prepare_data.make_train_folds.
     folds = np.minimum(3, (np.arange(n_tr) * 4) // n_tr).astype(np.int32)
     m_tr = folds != 0
     m_va = folds == 0
@@ -98,10 +90,16 @@ def run_10mer_leak_counterfactual() -> Dict[str, float]:
     dummy_span = np.array([32], dtype=np.int32)
     dummy_sg8 = np.full(65536, -1, dtype=np.int32)
 
-    def eval_protocol(screen_mask: np.ndarray) -> Dict[str, float]:
+    def eval_protocol(screen_mask: np.ndarray, shuffle_seed: int | None = None) -> Dict[str, float]:
         s_sc = np.ascontiguousarray(seq_tr[screen_mask], np.uint8)
         r_sc = np.ascontiguousarray(rc_tr[screen_mask], np.uint8)
         y6_sc = make_y6(screen_mask)
+        if shuffle_seed is not None:
+            # Hold the screen size and per-sequence counts fixed. Break the
+            # holdout sequence/target pairing only in the supervised screen.
+            assert screen_mask.all()
+            shuffled = np.random.default_rng(shuffle_seed).permutation(np.flatnonzero(m_va))
+            y6_sc[m_va] = y6_sc[shuffled]
         cnt10 = np.zeros(1048576, dtype=np.float32)
         sum10 = np.zeros((1048576, 6), dtype=np.float32)
         lib.screen_10mers(
@@ -165,9 +163,9 @@ def run_10mer_leak_counterfactual() -> Dict[str, float]:
         x_te = extract_10(seq_te, rc_te)
         p_te = x_te @ w + b
         return {
-            "oof_dev_r": float(pearsonr(p_va[:, 0], y_tr[m_va, 0])[0]),
-            "oof_hk_r": float(pearsonr(p_va[:, 1], y_tr[m_va, 1])[0]),
-            "oof_mean_r": 0.5 * (
+            "holdout_dev_r": float(pearsonr(p_va[:, 0], y_tr[m_va, 0])[0]),
+            "holdout_hk_r": float(pearsonr(p_va[:, 1], y_tr[m_va, 1])[0]),
+            "holdout_mean_r": 0.5 * (
                 float(pearsonr(p_va[:, 0], y_tr[m_va, 0])[0])
                 + float(pearsonr(p_va[:, 1], y_tr[m_va, 1])[0])
             ),
@@ -179,15 +177,20 @@ def run_10mer_leak_counterfactual() -> Dict[str, float]:
             ),
         }
 
-    leaky = eval_protocol(np.ones(n_tr, dtype=bool))
-    strict = eval_protocol(m_tr)
+    all_rows = np.ones(n_tr, dtype=bool)
+    global_screen = eval_protocol(all_rows)
+    restricted = eval_protocol(m_tr)
+    shuffled = [eval_protocol(all_rows, shuffle_seed=seed) for seed in range(5)]
     return {
-        "leaky": leaky,
-        "strict": strict,
-        "delta_oof_dev_r": leaky["oof_dev_r"] - strict["oof_dev_r"],
-        "delta_oof_mean_r": leaky["oof_mean_r"] - strict["oof_mean_r"],
-        "delta_test_dev_r": leaky["test_dev_r"] - strict["test_dev_r"],
-        "delta_test_mean_r": leaky["test_mean_r"] - strict["test_mean_r"],
+        "shuffled_holdout_screen": {"seeds": list(range(5)), "runs": shuffled},
+        "global_screen": global_screen,
+        "restricted_screen": restricted,
+        "holdout": "first quarter by row index, not a chromosome fold",
+        "n_holdout": int(m_va.sum()),
+        "delta_holdout_dev_r": global_screen["holdout_dev_r"] - restricted["holdout_dev_r"],
+        "delta_holdout_mean_r": global_screen["holdout_mean_r"] - restricted["holdout_mean_r"],
+        "delta_test_dev_r": global_screen["test_dev_r"] - restricted["test_dev_r"],
+        "delta_test_mean_r": global_screen["test_mean_r"] - restricted["test_mean_r"],
     }
 
 
@@ -225,29 +228,34 @@ def run_test() -> Dict[str, object]:
     cf = run_10mer_leak_counterfactual()
 
     print("\n=== Test 4: Cross-Fold Leakage Audit & Multi-Run Test Evaluation ===")
-    print(f"  Static audit: {len(pre_split_leaks)} global pre-split fitting steps found in hl_deepstarr.py:")
+    print(f"  Static audit: {len(pre_split_leaks)} globally fitted operations found in hl_deepstarr.py:")
     for item in pre_split_leaks:
         print(f"    L{item['line']:4d}: {item['description']}")
 
-    print("\n  Engine 6 10-mer Screening Counterfactual (Fold-0 OOF vs Held-Out Test):")
+    print("\n  10-mer screening demo (row-index holdout vs official Test):")
     print(
-        f"    Leaky  (screen all 4 folds): Fold-0 Dev={cf['leaky']['oof_dev_r']:.5f}, "
-        f"Mean={cf['leaky']['oof_mean_r']:.5f} | Test Dev={cf['leaky']['test_dev_r']:.5f}, "
-        f"Mean={cf['leaky']['test_mean_r']:.5f}"
+        f"    Global     (all rows): Holdout Dev={cf['global_screen']['holdout_dev_r']:.5f}, "
+        f"Mean={cf['global_screen']['holdout_mean_r']:.5f} | Test Dev={cf['global_screen']['test_dev_r']:.5f}, "
+        f"Mean={cf['global_screen']['test_mean_r']:.5f}"
     )
     print(
-        f"    Strict (screen 3 trn folds): Fold-0 Dev={cf['strict']['oof_dev_r']:.5f}, "
-        f"Mean={cf['strict']['oof_mean_r']:.5f} | Test Dev={cf['strict']['test_dev_r']:.5f}, "
-        f"Mean={cf['strict']['test_mean_r']:.5f}"
+        f"    Restricted (fit rows): Holdout Dev={cf['restricted_screen']['holdout_dev_r']:.5f}, "
+        f"Mean={cf['restricted_screen']['holdout_mean_r']:.5f} | Test Dev={cf['restricted_screen']['test_dev_r']:.5f}, "
+        f"Mean={cf['restricted_screen']['test_mean_r']:.5f}"
     )
     print(
-        f"    Delta  (Leaky - Strict)    : Fold-0 Dev={cf['delta_oof_dev_r']:+.5f}, "
-        f"Mean={cf['delta_oof_mean_r']:+.5f} (fake OOF gain!) | "
-        f"Test Dev={cf['delta_test_dev_r']:+.5f}, Mean={cf['delta_test_mean_r']:+.5f} "
-        f"(pure leak mirage = {cf['delta_oof_dev_r'] - cf['delta_test_dev_r']:+.5f} Dev)"
+        f"    Global − restricted  : Holdout Dev={cf['delta_holdout_dev_r']:+.5f}, "
+        f"Mean={cf['delta_holdout_mean_r']:+.5f} | "
+        f"Test Dev={cf['delta_test_dev_r']:+.5f}, Mean={cf['delta_test_mean_r']:+.5f}"
     )
 
-    print(f"\n  Documented Held-Out Test unlocks ({len(test_runs)} total in repo):")
+    shuffled = cf["shuffled_holdout_screen"]["runs"]
+    for metric in ("holdout_mean_r", "test_mean_r"):
+        values = [trial[metric] for trial in shuffled]
+        print(f"    Shuffled holdout targets in screen only, {metric}: mean={np.mean(values):.5f} "
+              f"range=[{min(values):.5f}, {max(values):.5f}] ({len(values)} seeds)")
+
+    print(f"\n  Documented Test results ({len(test_runs)} model milestones in v1):")
     for r in test_runs:
         print(
             f"    {str(r['timestamp']):20s} | {r['policy']:32s} | "
@@ -255,14 +263,13 @@ def run_test() -> Dict[str, object]:
         )
 
     assert len(pre_split_leaks) == 12
-    assert cf["delta_oof_dev_r"] > 0.010, "Expected > +0.010 fake OOF Dev inflation from 10-mer leak"
-    assert (cf["delta_oof_dev_r"] - cf["delta_test_dev_r"]) > 0.010, (
-        "Expected > +0.010 OOF-vs-Test leakage inflation"
-    )
-    assert cf["delta_test_mean_r"] < 0.001, "Expected no real Held-Out Test Mean gain from leaky screening"
-    assert len(test_runs) >= 3, "Expected >= 3 documented Test evaluations (v0, v5, final HL)"
+    assert cf["n_holdout"] == 50_287
+    for scores in (cf["global_screen"], cf["restricted_screen"], *shuffled):
+        for metric in scores.values():
+            assert np.isfinite(metric) and -1.0 <= metric <= 1.0
+    assert len(test_runs) >= 3, "Expected v0, v5 and v1 Test metrics"
 
-    print("\n[PASS] Test 4: Pre-split CV leakage, counterfactual inflation, and multi-run Test checks verified.")
+    print("\n[PASS] Test 4: Global fits, reduced screening demo and reported milestones checked.")
     return {
         "pre_split_leaks": pre_split_leaks,
         "counterfactual_10mer": cf,

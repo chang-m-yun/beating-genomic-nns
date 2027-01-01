@@ -32,6 +32,48 @@ from _utils import (
 )
 
 
+def paired_block_ci(split, y, pred_cnn, pred_hl, width=100_000, n_draws=10_000):
+    """Percentile interval for RC CNN minus full HL, conditional on both fitted models.
+
+    Resample nonempty chr2R blocks by FASTA start, keeping the two orientations,
+    tasks and predictors together. Sum moments first so each draw recomputes
+    the pooled Pearson r and gives each row its original weight within a block.
+    """
+    path = DATA_DIR / f"Sequences_{split.title()}.fa"
+    with path.open() as fasta:
+        headers = [line[1:].split("_") for line in fasta if line.startswith(">")]
+    assert len(headers) == len(y) and all(h[0] == "chr2R" for h in headers)
+    starts = np.array([int(h[1]) for h in headers])
+    n = len(y) // 2
+    np.testing.assert_array_equal(starts[:n], starts[n:])
+    _, groups = np.unique((starts - 1) // width, return_inverse=True)
+    groups = groups.ravel()
+    n_blocks = int(groups.max()) + 1
+    rng = np.random.default_rng(314159)
+    draws = rng.multinomial(n_blocks, np.full(n_blocks, 1.0 / n_blocks), size=n_draws)
+    weights = np.vstack([np.ones(n_blocks), draws])
+    y = y.astype(np.float64)
+
+    def correlations(pred):
+        x = pred.astype(np.float64)
+        moments = np.stack([np.ones_like(x), x, y, x*x, y*y, x*y], axis=1)
+        sums = np.zeros((n_blocks, 6, 2))
+        np.add.at(sums, groups, moments)
+        pooled = (weights @ sums.reshape(n_blocks, -1)).reshape(-1, 6, 2)
+        _, mx, my, xx, yy, xy = (pooled / pooled[:, :1]).transpose(1, 0, 2)
+        r = (xy - mx*my) / np.sqrt((xx - mx**2) * (yy - my**2))
+        return np.column_stack([r, r.mean(axis=1)])
+
+    delta = correlations(pred_cnn) - correlations(pred_hl)
+    assert np.isfinite(delta).all()
+    bounds = np.quantile(delta[1:], [0.025, 0.975], axis=0)
+    return {
+        "n_loci": n, "n_blocks": n_blocks, "width_bp": width, "draws": n_draws,
+        "seed": 314159, "estimate": delta[0].tolist(),
+        "ci95": {name: bounds[:, j].tolist() for j, name in enumerate(("Dev", "Hk", "Mean"))},
+    }
+
+
 def run_test() -> Dict[str, object]:
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
     cnn = load_deepstarr_cnn()
@@ -84,7 +126,10 @@ def run_test() -> Dict[str, object]:
             f"Expected 2-strand CNN MSE < Full HL MSE on {split}"
         )
 
+        ci = paired_block_ci(split, y, pred_cnn_2s, pred_full)
+        np.testing.assert_allclose(ci["estimate"][2], delta_vs_full, atol=1e-6)
         results[split] = {
+            "paired_block_bootstrap_cnn2s_minus_hlfull": ci,
             "N": int(len(seq_u8)),
             "exact_rc_paired": rc_paired and labels_paired,
             "cnn_1strand_max_rc_diff": rc_diff_cnn_1s,
@@ -116,6 +161,10 @@ def run_test() -> Dict[str, object]:
             f"Hk r = {m_cnn_2s['Hk_PCC'] - m_full['Hk_PCC']:+.5f}, "
             f"Mean MSE = {m_cnn_2s['Mean_MSE'] - m_full['Mean_MSE']:+.4f}"
         )
+
+        lo, hi = ci["ci95"]["Mean"]
+        print(f"Paired 95% interval for mean delta [{lo:+.5f}, {hi:+.5f}] "
+              f"({half:,} loci in {ci['n_blocks']} blocks of 100 kb)")
 
     print("\n[PASS] Test 1: 2-strand RC-averaged DeepSTARR CNN beats HL on both Val and Test.")
     return results

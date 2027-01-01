@@ -2,24 +2,9 @@
 """
 Test 3: Architecture, Parameter Count, Blend Weights, and Helical-Phase Ablation Audit.
 
-Verifies:
-  1. Exact parameter & disk-size accounting:
-     - Official DeepSTARR CNN: 624,738 params (622,722 trainable + 2,016 BN stats), 2.56 MB.
-     - Pure Parametric HL: 8,210,691 stored params (8,155,302 floats + 55,389 ints;
-       6,696,076 active floats even if PWM lookup tables are collapsed), 28.64 MB (11.2x disk).
-     - Full HL adds 201,148 memorized training sequences (25.14M nibble bytes + 804k float16
-       targets/residuals, 12.01 MB) -> 40.65 MB total (15.9x disk).
-  2. Hidden neural networks inside the "zero neural nets" 15-component stack:
-     - Stage-2 M4a-2/4/5/7 are four K-means RBF/Laplace/Cauchy/Poly kernel neural networks
-       holding 5,245,606 floats (8.4x DeepSTARR alone) and 30,088 centroids, receiving
-       ~80.2% (Dev) / ~83.5% (Hk) of the final Stage-3 linear blend weight (`s4_W_blend`).
-     - Stage-2 M4a-1 is a ReLU + sigmoid-GLU + quadratic MLP with a 12,943-dim hidden layer
-       (50.6x DeepSTARR's 256-unit Dense layer), receiving ~19.6% (Dev) / ~16.3% (Hk).
-     - Stage-1 E3 is a 1-layer 1D Conv RBF/cubic prototype network (576 prototypes, 1,062
-       channels per window).
-     - Stage-2 P_anch has 0.0000 direct weight in `s4_W_blend`, and Stage-3 `s4_W_veto == 0`.
-  3. Zeroing E1v2's highlighted 10.5-bp helical Fourier block (`600` cos/sin terms) leaves
-     Engine 1v2 Test Mean r unchanged or slightly higher.
+Count checkpoint entries and inspect blend coefficients. Measure the effect
+of masking 600 E1 helical pair terms on the E1 head and frozen v1 stack.
+Two global helical summaries and other engines remain available.
 """
 from __future__ import annotations
 
@@ -85,7 +70,7 @@ def run_test() -> Dict[str, object]:
     s4_veto_sz = int(d["s4_W_veto"].size + d["s4_b_veto"].size + d["s4_mv_v"].size + d["s4_sv_v"].size)
     active_non_lut_floats = total_float - (pwm_lut - pwm_unique) - s4_veto_sz
 
-    # Four Stage-2 K-means kernel neural nets (M4a-2, M4a-4, M4a-5, M4a-7)
+    # Four Stage-2 prototype kernel heads (M4a-2, M4a-4, M4a-5, M4a-7)
     m4_krr_keys = [
         "s4_P_met2", "s4_protos2", "s4_W_m2", "s4_b_m2", "s4_g2",
         "s4_P_q64", "s4_protos4", "s4_W_m4", "s4_b_m4", "s4_g4",
@@ -115,7 +100,7 @@ def run_test() -> Dict[str, object]:
     assert krr_share_dev > 0.78 and krr_share_hk > 0.80
     assert m4_krr_floats > 8.0 * ds["total"]
 
-    # Hidden layer widths
+    # Design matrix widths
     m1_width = int(d["s4_W_m1"].shape[0])
     stage2_total_width = int(
         d["s4_W_m1"].shape[0]
@@ -175,40 +160,59 @@ def run_test() -> Dict[str, object]:
     m_e1_no_hel = compute_metrics(pred_e1_no_hel, y_test)
     hel_delta = m_e1_no_hel["Mean_PCC"] - m_e1["Mean_PCC"]
 
-    print("\n=== Test 3: Parameter Count, Hidden Neural Nets, Blend Weights & Helical Ablation ===")
+    # One representative per RC pair, identical rows in both conditions.
+    # Override the checkpoint in memory without changing the original model.
+    half = n_test // 2
+    np.testing.assert_array_equal(seq_u8[half:], rc_u8[:half])
+    np.testing.assert_array_equal(y_test[half:], y_test[:half])
+    masked = {**hl_model, "cp": {**cp, "e1_W1": w1_no_hel}}
+    baseline = hl.predict_both(hl_model, seq_u8[:half], rc_u8[:half])
+    ablated = hl.predict_both(masked, seq_u8[:half], rc_u8[:half])
+    stack = {}
+    for name, before, after in zip(("parametric", "full"), baseline, ablated):
+        a = compute_metrics(before, y_test[:half])
+        b = compute_metrics(after, y_test[:half])
+        assert np.isfinite(after).all() and not np.array_equal(before, after)
+        stack[name] = {"baseline": a, "masked": b, "delta_mean_pcc": b["Mean_PCC"] - a["Mean_PCC"]}
+
+    print("\n=== Test 3: Checkpoint Size, Blend Weights & Helical Ablation ===")
     print(f"  DeepSTARR CNN           : {ds['total']:>10,d} params | {ds['bytes']/1e6:6.2f} MB")
     print(
-        f"  Pure Parametric HL      : {total_stored:>10,d} stored ({active_non_lut_floats:,d} active non-LUT floats) "
-        f"| {par_bytes/1e6:6.2f} MB ({total_stored/ds['total']:.1f}x params, {par_bytes/ds['bytes']:.1f}x disk)"
+        f"  Pure Parametric HL      : {total_stored:>10,d} stored ({active_non_lut_floats:,d} estimated non-LUT floats) "
+        f"| {par_bytes/1e6:6.2f} MB ({total_stored/ds['total']:.1f}x entries, {par_bytes/ds['bytes']:.1f}x disk)"
     )
     print(
         f"  Full HL (+Homology)     : +{n_mem_seqs:,d} memorized train seqs ({hom_nibbles:,d} bytes + {hom_ty4:,d} targets) "
         f"| {full_bytes/1e6:6.2f} MB ({full_bytes/ds['bytes']:.1f}x disk)"
     )
     print(
-        f"  4 Stage-2 K-means Nets  : {m4_krr_floats:>10,d} floats ({m4_krr_floats/ds['total']:.1f}x DeepSTARR alone), "
+        f"  4 Stage-2 kernel heads  : {m4_krr_floats:>10,d} floats ({m4_krr_floats/ds['total']:.1f}x DeepSTARR alone), "
         f"{m4_krr_centroids:,d} centroids"
     )
-    print(f"  Stage-2 M4a-1 MLP width : {m1_width:,d} hidden units ({m1_width/256:.1f}x DeepSTARR Dense_1=256)")
-    print(f"  Stage-2 total width     : {stage2_total_width:,d} hidden units across M4a-1/2/4/5/7")
+    print(f"  Stage-2 M4a-1 width : {m1_width:,d} features ({m1_width/256:.1f}x DeepSTARR Dense_1=256)")
+    print(f"  Stage-2 total width     : {stage2_total_width:,d} features across M4a-1/2/4/5/7")
     print(f"  Stage-1 E3 Conv net     : {e3_prototypes} K-means prototypes (1-layer 1D Conv, 1,062 channels/win)")
     print("\n  Final Stage-3 Blend Weights (`s4_W_blend`):")
-    blend_names = ["P_anch (linear)", "M4a-1 (ReLU/GLU/quad MLP)", "M4a-2 (K-means KRR)", "M4a-4 (K-means KRR)", "M4a-5 (Dual K-means KRR)", "M4a-7 (Unsup K-means KRR)", "Intercept"]
+    blend_names = ["P_anch (linear)", "M4a-1 (spline/gate/pair)", "M4a-2 (K-means KRR)", "M4a-4 (K-means KRR)", "M4a-5 (Dual K-means KRR)", "M4a-7 (Unsup K-means KRR)", "Intercept"]
     for idx, nm in enumerate(blend_names):
         print(f"    {nm:28s}: Dev={w_blend[idx,0]:+.4f}  Hk={w_blend[idx,1]:+.4f}")
-    print(f"  4 K-means Kernel Nets share of blend : Dev={100*krr_share_dev:.1f}%, Hk={100*krr_share_hk:.1f}%")
-    print(f"  M4a-1 MLP share of blend             : Dev={100*m1_share_dev:.1f}%, Hk={100*m1_share_hk:.1f}%")
+    print(f"  4 K-means kernel heads share of blend : Dev={100*krr_share_dev:.1f}%, Hk={100*krr_share_hk:.1f}%")
+    print(f"  M4a-1 share of blend             : Dev={100*m1_share_dev:.1f}%, Hk={100*m1_share_hk:.1f}%")
     print(f"  Stage-3 s4_W_veto max|w|             : {w_veto_max:.1e} (identically inactive)")
     print(
         f"  E1v2 10.5-bp Helical Block Ablation  : full={m_e1['Mean_PCC']:.5f} -> "
         f"zeroed={m_e1_no_hel['Mean_PCC']:.5f} (delta={hel_delta:+.5f})"
     )
 
+    for name, scores in stack.items():
+        print(f"  Frozen {name} Test mean r: {scores['baseline']['Mean_PCC']:.7f} -> "
+              f"{scores['masked']['Mean_PCC']:.7f} (delta={scores['delta_mean_pcc']:+.7f})")
+
     assert total_stored > 8_000_000
     assert full_bytes / ds["bytes"] > 15.0
     assert abs(hel_delta) < 0.002
 
-    print("\n[PASS] Test 3: Parameter inflation, hidden Conv/MLP/RBF nets, and blend dominance verified.")
+    print("\n[PASS] Test 3: Checkpoint accounting and frozen-stack ablation completed.")
     return {
         "deepstarr": ds,
         "hl_parametric_stored": total_stored,
@@ -229,6 +233,7 @@ def run_test() -> Dict[str, object]:
         "e3_prototypes": e3_prototypes,
         "s4_W_blend": w_blend.tolist(),
         "s4_W_veto_max_abs": w_veto_max,
+        "stack_test_helical_ablation": stack,
         "e1_test_full": m_e1,
         "e1_test_no_helical": m_e1_no_hel,
     }

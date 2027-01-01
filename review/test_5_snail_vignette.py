@@ -1,29 +1,18 @@
 #!/usr/bin/env python3
-"""
-Test 5: Audit of the Flagship "Persian Cat" / Snail-vs-AP-1 Vignette (Locus #65638).
+"""Check the two v1 steric denominators and evaluate training locus #65638.
 
-Verifies:
-  1. Code audit: Figure 2's claimed cross-motif steric denominator
-     `1 + z_AP1 + g_2 * z_Snail` does NOT exist in `hl_deepstarr.py`. In both
-     `extract_e1_fused` and `extract_cholesky_field_and_15win`, the steric denominator
-     `1 + wz` sums `za[p-3..p+3]` strictly within a single motif `m` (self-overlap only).
-  2. In-sample vs OOF check: the blog's `-0.71` is the in-sample prediction of the full
-     checkpoint trained on `#65638` (`-0.7143`), whereas its OOF prediction is `-0.8096`.
-  3. Causal mutagenesis on `#65638` (`bp 49-59 = CAGGTGACTCA`, Snail `CAGGTG` overlapping
-     AP-1 `TGACTCA` by 2 bp):
-     - Across 4 neutral Snail-deleting substitutions (keeping AP-1 `TGACTCA` intact),
-       `Quench25bp_DevAct_x_DevRep` does NOT decrease at all (`12.80 -> 12.81-12.84`),
-       and Pure Parametric HL remains strongly silenced (`-0.43` to `-0.92`, nowhere near
-       `+1.85`) with weak average derepression (`~+0.10`, smaller than 2-strand CNN's `~+0.14`).
-     - Deleting AP-1 (`TGACTCA -> TGAAAAA`, keeping Snail `CAGGTG` intact) drops Engine 1v2
-       by `-0.78` and Pure Parametric HL by `-0.36`, proving HL scores AP-1 as actively bound
-       rather than sterically vetoed by Snail.
+Scan the four Snail-side bases outside AP-1. Cross every single-base
+change there with every single-base change on the AP-1 side. The shared
+TG and flanking sequence are fixed. Scores are predictions at one locus.
 """
 from __future__ import annotations
 
+import argparse
+import csv
 import ctypes as ct
 import re
 import sys
+from itertools import product
 from pathlib import Path
 from typing import Dict
 
@@ -46,18 +35,43 @@ def audit_steric_denominator_code() -> Dict[str, object]:
     src = (REPO_ROOT / "hl_deepstarr.py").read_text()
     lines = src.splitlines()
     hits = []
-    for idx, line in enumerate(lines, 1):
-        if re.search(r"za\[p\]\s*/\s*\(1\.f\s*\+\s*wz\)", line):
-            # Capture surrounding 10 lines to confirm wz sums za[p-k] / za[p+k] (single-motif array)
-            snippet = "\n".join(lines[max(0, idx - 6) : min(len(lines), idx + 2)])
-            assert "za[p-k]" in snippet or "za[p - k]" in snippet
-            assert "z_Snail" not in src and "z_AP1" not in src
-            hits.append({"line": idx, "line_text": line.strip()})
-    assert len(hits) >= 2, f"Expected steric denominator in E1v2 and E2 kernels, found {len(hits)}"
-    return {"steric_sites": hits, "cross_motif_steric_exists": False}
+    for idx, line in enumerate(lines):
+        if not re.search(r"za\[p\]\s*/\s*\(1\.f\s*\+\s*wz\)", line):
+            continue
+        # Pin the local source pattern in v1. Other parts of the model
+        # combine different motifs, so this checks only these denominators.
+        loop = max(i for i in range(idx) if "for (int m = 0;" in lines[i])
+        body = "".join("".join(lines[loop:idx]).split())
+        assert "tL=lL+(size_t)m*4097" in body and "za[p]=zf+zr;" in body
+        init, update = ("".join(x.split()) for x in lines[idx - 2:idx])
+        assert init == "floatwz=za[p];"
+        assert update.replace("W_pwm", "W") == (
+            "for(intk=1;k<=3;++k)wz+=gw[k]*"
+            "(((p-k>=0)?za[p-k]:0.f)+((p+k<W)?za[p+k]:0.f));"
+        )
+        hits.append({"line": idx + 1, "line_text": line.strip(), "motif_loop": loop + 1,
+                     "wz_update": lines[idx - 1].strip()})
+    assert len(hits) == 2, f"Expected E1v2 and E2 steric denominators, found {len(hits)}"
+    return {"steric_sites": hits}
 
 
-def run_test() -> Dict[str, object]:
+def distance(a: str, b: str) -> int:
+    return sum(x != y for x, y in zip(a, b, strict=True))
+
+
+def summarize(values: np.ndarray) -> dict:
+    return {
+        "n": int(values.size),
+        "mean": float(values.mean()),
+        "median": float(np.median(values)),
+        "min": float(values.min()),
+        "max": float(values.max()),
+        "positive": int((values > 0).sum()),
+        "negative": int((values < 0).sum()),
+    }
+
+
+def run_test(tsv: Path | None = None) -> Dict[str, object]:
     code_audit = audit_steric_denominator_code()
 
     seq_tr, _, y_tr, oof_res = unpack_homology_train()
@@ -69,18 +83,28 @@ def run_test() -> Dict[str, object]:
     p_col = wt_seq.find("CAGGTGACTCA")
     assert p_col == 49, f"Expected CAGGTGACTCA at 0-idx 49, found {p_col}"
 
-    # 4 neutral Snail-ablating mutations (mutate CAGG -> XXXX, keeping AP-1 TGACTCA intact)
-    # + 1 AP-1-ablating mutation (keep Snail CAGGTG intact, mutate ACTCA -> AAAAA)
-    variants = [
-        ("WT (Snail+AP1)", wt_seq),
-        ("Mut1_AAAG (no Snail)", wt_seq[:p_col] + "AAAG" + wt_seq[p_col + 4 :]),
-        ("Mut2_TCAA (no Snail)", wt_seq[:p_col] + "TCAA" + wt_seq[p_col + 4 :]),
-        ("Mut3_CTTT (no Snail)", wt_seq[:p_col] + "CTTT" + wt_seq[p_col + 4 :]),
-        ("Mut4_ACGA (no Snail)", wt_seq[:p_col] + "ACGA" + wt_seq[p_col + 4 :]),
-        ("Mut_AP1 (no AP1)", wt_seq[: p_col + 6] + "AAAAA" + wt_seq[p_col + 11 :]),
-    ]
+    prefix, tail = wt_seq[49:53], wt_seq[55:60]
+    words = map("".join, product("ACGT", repeat=4))
+    alternatives = [word for word in words if word != prefix]
+    singles = [a for a in alternatives if distance(a, prefix) == 1]
+    tail_singles = [tail[:i] + b + tail[i+1:] for i, old in enumerate(tail) for b in "ACGT" if b != old]
+    assert len(singles) == 12 and len(tail_singles) == 15
+    assert all(distance(tail, b) == 1 for b in tail_singles)
 
-    seqs = [s for _, s in variants]
+    # Use the same WT and single-edit predictions in every interaction contrast.
+    sites = [(prefix, tail)] + [(a, tail) for a in alternatives] + [(prefix, "AAAAA")]
+    sites.extend(product([prefix] + singles, tail_singles))
+    index = {site: i for i, site in enumerate(sites)}
+    seqs = [wt_seq[:49] + a + "TG" + b + wt_seq[60:] for a, b in sites]
+    assert seqs[0] == wt_seq and len(set(seqs)) == len(sites) == 452
+    assert all(seqs[index[a, tail]][53:] == wt_seq[53:] for a in alternatives)
+
+    # Retain the original four examples and AP-1 control for direct comparison.
+    variants = [("WT", 0)]
+    for i, a in enumerate(("AAAG", "TCAA", "CTTT", "ACGA"), 1):
+        variants.append((f"Mut{i}_{a}", index[a, tail]))
+    variants.append(("Mut_AP1", index[prefix, "AAAAA"]))
+
     u8, rc = encode_sequences(seqs)
 
     hl, hl_model = load_hl_model()
@@ -102,15 +126,14 @@ def run_test() -> Dict[str, object]:
         hl._ptr(hl_model["e1_sg"]),
         hl._ptr(xb), d_e1, ct.c_void_p(0), 0,
     )
-    quench_idx = 131  # Verified in omp_rule_ladder.py: Quench25bp_DevAct_x_DevRep
+    quench_idx = 131  # extract_e1_fused assigns log1pf(qd) here.
     quench_vals = xb[:, quench_idx].astype(float)
     quench_w = float(cp["e1_W1"][quench_idx, 0])
     e1_dev = (xb @ cp["e1_W1"][:, 0] + cp["e1_b1"][0]).astype(float)
 
     # Pure Parametric HL & Full HL
-    p_par = hl.predict_parametric(hl_model, u8, rc)[:, 0].astype(float)
-    _, p_full_arr = hl.predict_both(hl_model, u8, rc, precomputed_param=hl.predict_parametric(hl_model, u8, rc))
-    p_full = p_full_arr[:, 0].astype(float)
+    param, full = hl.predict_both(hl_model, u8, rc)
+    p_par, p_full = param[:, 0].astype(float), full[:, 0].astype(float)
 
     # 2-strand DeepSTARR CNN
     cnn = load_deepstarr_cnn()
@@ -118,7 +141,6 @@ def run_test() -> Dict[str, object]:
 
     rows = []
     print("\n=== Test 5: Locus #65638 ('Persian Cat' / Snail-vs-AP-1) Forensic Audit ===")
-    print(f"  Code audit: cross-motif steric denominator exists? {code_audit['cross_motif_steric_exists']}")
     for h in code_audit["steric_sites"]:
         print(f"    L{h['line']:4d}: {h['line_text']}  (single-motif za[p] only)")
     print(
@@ -130,7 +152,8 @@ def run_test() -> Dict[str, object]:
         f"{'E1v2 Dev (d)':>15s} | {'HL Param (d)':>15s} | {'CNN 2-str (d)':>15s}"
     )
     print("  " + "-" * 102)
-    for i, (name, seq) in enumerate(variants):
+    for name, i in variants:
+        seq = seqs[i]
         row = {
             "variant": name,
             "site_49_59": seq[p_col : p_col + 11],
@@ -157,23 +180,51 @@ def run_test() -> Dict[str, object]:
     mean_hl_snail_delta = float(np.mean([r["hl_param_delta"] for r in snail_muts]))
     mean_cnn_snail_delta = float(np.mean([r["cnn_2str_delta"] for r in snail_muts]))
     print(
-        f"\n  Mean Snail-ablation delta across 4 neutral muts: "
+        f"\n  Mean delta across the four original prefix edits: "
         f"HL Param = {mean_hl_snail_delta:+.4f}, 2-strand CNN = {mean_cnn_snail_delta:+.4f}"
     )
 
-    # Hard assertions proving the vignette does not match what the model actually computes
-    assert all(r["quench25bp"] >= rows[0]["quench25bp"] - 1e-3 for r in snail_muts), (
-        "Quench25bp unexpectedly decreased on Snail deletion"
+    # Regression checks on the original examples, independent of their interpretation.
+    assert abs(p_par[0] - (-0.7143)) < 0.01 and abs(oof_dev_pred - (-0.8094)) < 0.01
+    np.testing.assert_allclose(
+        [mean_hl_snail_delta, mean_cnn_snail_delta, ap1_mut["e1_delta"], ap1_mut["hl_param_delta"]],
+        [0.0976, 0.1405, -0.778, -0.360], atol=0.002,
     )
-    assert all(r["hl_param_dev"] < -0.35 for r in snail_muts), (
-        "Expected HL to remain strongly silenced after Snail deletion"
-    )
-    assert ap1_mut["e1_delta"] < -0.50 and ap1_mut["hl_param_delta"] < -0.25, (
-        "Expected AP-1 deletion to drop score strongly (showing AP-1 was NOT vetoed)"
-    )
-    assert abs(p_par[0] - (-0.7143)) < 0.01 and abs(oof_dev_pred - (-0.8096)) < 0.01
 
-    print("\n[PASS] Test 5: Flagship #65638 Snail-vs-AP-1 mechanism contradicted by code & mutagenesis.")
+    scores = {"quench25bp": quench_vals, "e1_dev": e1_dev, "hl_param_dev": p_par,
+              "hl_full_dev": p_full, "cnn_2str_dev": p_cnn.astype(float)}
+    scan = {}
+    for name, y in scores.items():
+        assert np.isfinite(y).all()
+        intact = y[[index[a, tail] for a in alternatives]]
+        s = y[[index[a, tail] for a in singles]]
+        a = y[[index[prefix, b] for b in tail_singles]]
+        both = y[[[index[x, b] for b in tail_singles] for x in singles]]
+        interaction = both - s[:, None] - a[None, :] + y[0]
+        assert interaction.shape == (12, 15)
+        scan[name] = {
+            "wt": float(y[0]),
+            "all_delta": summarize(intact - y[0]),
+            "single_delta": summarize(s - y[0]),
+            "interaction": summarize(interaction),
+            "all_above_zero": int((intact > 0).sum()),
+        }
+        print(f"  {name:14s} | mean delta (255) {np.mean(intact - y[0]):+.5f} | "
+              f"singles (12) {np.mean(s - y[0]):+.5f} | interaction (180) {interaction.mean():+.5f}")
+
+    np.testing.assert_allclose(
+        [scan["hl_param_dev"][key]["mean"] for key in ("all_delta", "single_delta", "interaction")],
+        [0.03439, 0.05003, -0.01041], atol=0.002,
+    )
+    if tsv is not None:
+        with tsv.open("w", newline="") as f:
+            writer = csv.writer(f, delimiter="\t", lineterminator="\n")
+            writer.writerow(["site_49_59", "prefix_edits", "tail_edits", *scores])
+            for i, (a, b) in enumerate(sites):
+                writer.writerow([seqs[i][49:60], distance(a, prefix), distance(b, tail),
+                                 *(f"{y[i]:.8f}" for y in scores.values())])
+
+    print("\n[PASS] Test 5: Audited the two v1 kernels and scored 452 distinct sequences.")
     return {
         "code_audit": code_audit,
         "locus_index": 65638,
@@ -184,6 +235,8 @@ def run_test() -> Dict[str, object]:
         "mean_hl_snail_ablation_delta": mean_hl_snail_delta,
         "mean_cnn_snail_ablation_delta": mean_cnn_snail_delta,
         "variants": rows,
+        "prefix_scan": scan,
+        "quench25bp_e1_dev_weight": quench_w,
     }
 
 
@@ -192,4 +245,6 @@ def test_snail_vignette() -> None:
 
 
 if __name__ == "__main__":
-    run_test()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tsv", type=Path, help="Export all 452 model predictions")
+    run_test(parser.parse_args().tsv)
